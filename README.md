@@ -56,7 +56,7 @@ The image has a `HEALTHCHECK` that runs `wharf-agent healthcheck`. It reports he
 1. **Enrollment** — generates a persistent self-signed TLS identity on first run, registers with the controller, and waits (`pending`) until an admin approves it from the Hosts page.
 2. **Live state push** — once approved, opens a persistent WebSocket tunnel and pushes periodic snapshots of containers/images/volumes/networks; the controller never has to poll it for routine state.
 3. **On-demand commands** — the same tunnel answers one-off requests from the controller: restart/stop a container, tail logs, inspect, live stats, `docker system df`, and so on.
-4. **Deploys** — polls `GET /agent/commands` for queued work. A local (non-Git) stack's compose content is handed over directly; a Git stack is cloned with a transient deploy credential (SSH key or HTTP token, never persisted beyond the clone). Secrets are decrypted by relaying ciphertext back to the controller's custodian — the agent itself never holds a private key.
+4. **Deploys** — polls `GET /agent/commands` for queued work. A local (non-Git) stack's compose content is handed over directly; a Git stack is cloned with a transient deploy credential (SSH key or HTTP token, never persisted beyond the clone). Secrets are decrypted by relaying ciphertext back to the controller's custodian — the agent itself never holds a private key. Before anything secret is written to disk, any `*.wharf.tmpl` file of the repository (say `config/app.json.wharf.tmpl`) is rendered next to itself (`config/app.json`) with the stack's variables, all or nothing; see [Config templates](https://wharf.forgelab.me/guide/config-templates).
 
 ## Updating an agent
 

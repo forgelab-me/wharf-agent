@@ -327,11 +327,12 @@ func handleCommand(ctx context.Context, conn *websocket.Conn, writeMu *sync.Mute
 // duration of one operation, nothing else on the host -- a path
 // traversal bug here can at worst escape into this throwaway
 // container's own ephemeral filesystem, never the real host or another
-// volume. alpine:3.24.1 specifically (not "latest") because it's the
+// volume. alpine:3.24.4 specifically (not "latest") because it's the
 // exact tag this agent's own image is already built on (cf.
 // agent/Dockerfile) -- already cached on any host that's pulled the
-// agent, so this never needs its own separate pull.
-const volumeHelperImage = "alpine:3.24.1"
+// agent, so this never needs its own separate pull. Bump it together
+// with the Dockerfile's FROM, never alone.
+const volumeHelperImage = "alpine:3.24.4"
 
 // volumeListScript lists one directory's immediate children as
 // tab-separated "type\tsize\tmtime\tname" lines. NUL-delimited find/read

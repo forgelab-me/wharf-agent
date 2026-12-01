@@ -2,6 +2,18 @@
 
 All notable changes to `wharf-agent` are documented here. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match the `vX.Y.Z` git tags that trigger a release build.
 
+## [0.11.0] - 2026-12-01
+
+### Added
+- **Config file templates.** A Git stack can keep a config file that needs a secret in the repository with placeholders: `config/app.json.wharf.tmpl` is rendered at deploy time into `config/app.json`, next to it, with the stack's own variables (`${NAME}`, or `${NAME|json}` to escape the value for a JSON string; `$${` for a literal `${`). Strict like `secrets.refs.yaml`: an unset variable, a malformed placeholder or an unknown filter fails the deploy with every problem listed by file and line (never a value), and nothing is written unless every template is clean. The rendering happens before `.env` and `secrets/` are written, so a failed deploy leaves none of them. A symlinked or oversized template, or a rendered file that would replace one of the repository's, is refused. Only the `.wharf.tmpl` suffix counts, so a repository's own `.tmpl` files are never touched. A repository without such a file behaves exactly as before. A rendered file keeps its template's permissions. See [Config templates](https://wharf.forgelab.me/guide/config-templates).
+
+### Security
+- The image is built with Go 1.27.4 instead of 1.27.2. Go 1.27.4 carries twelve security fixes: an HTTP/1 server crash in `net/http` (a race in `MaxBytesReader`'s header handling) and eleven issues in the toolchain at build time, mostly around cgo. The agent runs no HTTP server and is built without cgo, so none of them reached it directly; the update keeps its binary off vulnerability scanners' lists. See the [Go 1.27.4 announcement](https://groups.google.com/g/golang-announce/c/iY8TY0wWgbM/m/KsU1KfWgAQAJ).
+- The image is built on Alpine 3.24.4 instead of 3.24.2, which brings the package security updates of 3.24.3 and 3.24.4. The openssh advisory of 3.24.4 concerns `openssh-server`, which the image does not install (it only ships the client, for `git`).
+
+### Changed
+- The helper container behind the volume browser runs `alpine:3.24.4`, the tag the agent's own image is built on, instead of `alpine:3.24.1`.
+
 ## [0.10.0] - 2026-11-04
 
 ### Added

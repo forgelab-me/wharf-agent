@@ -392,7 +392,11 @@ func runGitDeploy(client *http.Client, controllerURL string, cmd commandResponse
 		return "failed", "read " + refsFileName + ": " + err.Error(), composeContent
 	}
 
-	var notes string
+	var (
+		notes       string
+		env         map[string]string
+		haveSecrets bool
+	)
 	if hasRefs {
 		// secrets.refs.yaml is the only source: secrets.enc.yaml is sent
 		// along solely so ref+sops:// entries can read from it.
@@ -400,16 +404,11 @@ func runGitDeploy(client *http.Client, controllerURL string, cmd commandResponse
 		if err != nil {
 			return "failed", "read " + encFileName + ": " + err.Error(), composeContent
 		}
-		env, resolveNotes, err := resolveViaController(client, controllerURL, cmd.DeploymentID, refs, enc)
+		resolved, resolveNotes, err := resolveViaController(client, controllerURL, cmd.DeploymentID, refs, enc)
 		if err != nil {
 			return "failed", "resolve " + refsFileName + ": " + err.Error(), composeContent
 		}
-		if err := writeEnvFile(dir, env); err != nil {
-			return "failed", err.Error(), composeContent
-		}
-		if err := writeSecretFiles(dir, env, composeContent); err != nil {
-			return "failed", err.Error(), composeContent
-		}
+		env, haveSecrets = resolved, true
 		for _, n := range resolveNotes {
 			notes += "note: " + n + "\n"
 		}
@@ -418,7 +417,22 @@ func runGitDeploy(client *http.Client, controllerURL string, cmd commandResponse
 		if err != nil {
 			return "failed", "decrypt " + encFileName + ": " + err.Error(), composeContent
 		}
-		env := parseEnvLines(string(plaintext))
+		env, haveSecrets = parseEnvLines(string(plaintext)), true
+	}
+
+	// *.wharf.tmpl files are rendered with the stack's variables before
+	// anything secret is written to disk: a template that cannot be filled
+	// (an unset variable, a typo) fails the deploy here, leaving neither a
+	// half-rendered file nor a .env behind. Cf. templates.go.
+	rendered, err := renderTemplates(composeDir, env)
+	if err != nil {
+		return "failed", err.Error(), composeContent
+	}
+	if len(rendered) > 0 {
+		notes += "note: rendered " + strings.Join(rendered, ", ") + " from " + templateSuffix + " files\n"
+	}
+
+	if haveSecrets {
 		if err := writeEnvFile(dir, env); err != nil {
 			return "failed", err.Error(), composeContent
 		}
