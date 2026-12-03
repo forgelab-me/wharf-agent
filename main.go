@@ -303,7 +303,7 @@ func runLocalDeploy(cmd commandResponse) (status, output, composeContent string)
 	if err := writeEnvFile(dir, cmd.Env); err != nil {
 		return "failed", err.Error(), ""
 	}
-	if err := writeSecretFiles(dir, cmd.Env, cmd.ComposeContent); err != nil {
+	if err := writeSecretFiles(dir, cmd.Env, nil, cmd.ComposeContent); err != nil {
 		return "failed", err.Error(), ""
 	}
 
@@ -395,6 +395,7 @@ func runGitDeploy(client *http.Client, controllerURL string, cmd commandResponse
 	var (
 		notes       string
 		env         map[string]string
+		binary      map[string]bool
 		haveSecrets bool
 	)
 	if hasRefs {
@@ -404,11 +405,11 @@ func runGitDeploy(client *http.Client, controllerURL string, cmd commandResponse
 		if err != nil {
 			return "failed", "read " + encFileName + ": " + err.Error(), composeContent
 		}
-		resolved, resolveNotes, err := resolveViaController(client, controllerURL, cmd.DeploymentID, refs, enc)
+		resolved, binaryKeys, resolveNotes, err := resolveViaController(client, controllerURL, cmd.DeploymentID, refs, enc)
 		if err != nil {
 			return "failed", "resolve " + refsFileName + ": " + err.Error(), composeContent
 		}
-		env, haveSecrets = resolved, true
+		env, binary, haveSecrets = resolved, binaryKeys, true
 		for _, n := range resolveNotes {
 			notes += "note: " + n + "\n"
 		}
@@ -436,7 +437,7 @@ func runGitDeploy(client *http.Client, controllerURL string, cmd commandResponse
 		if err := writeEnvFile(dir, env); err != nil {
 			return "failed", err.Error(), composeContent
 		}
-		if err := writeSecretFiles(dir, env, composeContent); err != nil {
+		if err := writeSecretFiles(dir, env, binary, composeContent); err != nil {
 			return "failed", err.Error(), composeContent
 		}
 	}
@@ -614,7 +615,12 @@ func fileSecretKeys(composeContent string) map[string]bool {
 // scratch on every deploy, so a key removed, renamed, or switched away
 // from file: sourcing since the last deploy would otherwise leave its
 // old plaintext file behind forever.
-func writeSecretFiles(dir string, env map[string]string, composeContent string) error {
+//
+// binary names the keys whose value is the base64 of a binary file (a PKCS#12
+// certificate, cf. the controller's BinaryProvider): their secret file holds
+// the decoded bytes. Everywhere else (.env, templates) such a value stays the
+// base64 text, which is all a variable can hold.
+func writeSecretFiles(dir string, env map[string]string, binary map[string]bool, composeContent string) error {
 	secretsDir := filepath.Join(dir, "secrets")
 	if err := os.RemoveAll(secretsDir); err != nil {
 		return fmt.Errorf("clear stale secrets directory: %w", err)
@@ -640,7 +646,15 @@ func writeSecretFiles(dir string, env map[string]string, composeContent string) 
 		if strings.ContainsAny(key, "/\\") {
 			return fmt.Errorf("invalid secret key %q: must not contain a path separator", key)
 		}
-		if err := os.WriteFile(filepath.Join(secretsDir, key), []byte(value), 0o600); err != nil {
+		content := []byte(value)
+		if binary[key] {
+			decoded, err := base64.StdEncoding.DecodeString(value)
+			if err != nil {
+				return fmt.Errorf("secret %q is marked as a file but is not valid base64", key)
+			}
+			content = decoded
+		}
+		if err := os.WriteFile(filepath.Join(secretsDir, key), content, 0o600); err != nil {
 			return fmt.Errorf("write secret file %q: %w", key, err)
 		}
 	}

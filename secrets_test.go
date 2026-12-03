@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"encoding/base64"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -52,7 +56,7 @@ func TestWriteSecretFilesOnlyWritesKeysUsedViaFile(t *testing.T) {
 	// Only DB_PASSWORD is referenced by the compose file's "file:" source
 	// -- API_TOKEN is one of the stack's configured secrets but isn't
 	// consumed as a file by anything here, so it must get no file at all.
-	if err := writeSecretFiles(dir, env, composeFileSecret("DB_PASSWORD")); err != nil {
+	if err := writeSecretFiles(dir, env, nil, composeFileSecret("DB_PASSWORD")); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "secrets", "DB_PASSWORD")); err != nil {
@@ -67,7 +71,7 @@ func TestWriteSecretFilesWritesNothingWhenComposeNeverUsesFile(t *testing.T) {
 	dir := t.TempDir()
 
 	env := map[string]string{"SOME_VAR": "value"}
-	if err := writeSecretFiles(dir, env, composeNoFileSecret); err != nil {
+	if err := writeSecretFiles(dir, env, nil, composeNoFileSecret); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "secrets")); !os.IsNotExist(err) {
@@ -78,7 +82,7 @@ func TestWriteSecretFilesWritesNothingWhenComposeNeverUsesFile(t *testing.T) {
 func TestWriteSecretFilesRemovesRenamedKey(t *testing.T) {
 	dir := t.TempDir()
 
-	if err := writeSecretFiles(dir, map[string]string{"API_TOKEN": "sk-old"}, composeFileSecret("API_TOKEN")); err != nil {
+	if err := writeSecretFiles(dir, map[string]string{"API_TOKEN": "sk-old"}, nil, composeFileSecret("API_TOKEN")); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 	oldPath := filepath.Join(dir, "secrets", "API_TOKEN")
@@ -86,7 +90,7 @@ func TestWriteSecretFilesRemovesRenamedKey(t *testing.T) {
 		t.Fatalf("secret file not written: %v", err)
 	}
 
-	if err := writeSecretFiles(dir, map[string]string{"NEW_API_TOKEN": "sk-new"}, composeFileSecret("NEW_API_TOKEN")); err != nil {
+	if err := writeSecretFiles(dir, map[string]string{"NEW_API_TOKEN": "sk-new"}, nil, composeFileSecret("NEW_API_TOKEN")); err != nil {
 		t.Fatalf("write renamed: %v", err)
 	}
 	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
@@ -102,7 +106,7 @@ func TestWriteSecretFilesRemovesFileWhenComposeStopsUsingIt(t *testing.T) {
 	dir := t.TempDir()
 
 	env := map[string]string{"API_TOKEN": "sk-old"}
-	if err := writeSecretFiles(dir, env, composeFileSecret("API_TOKEN")); err != nil {
+	if err := writeSecretFiles(dir, env, nil, composeFileSecret("API_TOKEN")); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 	secretsDir := filepath.Join(dir, "secrets")
@@ -113,7 +117,7 @@ func TestWriteSecretFilesRemovesFileWhenComposeStopsUsingIt(t *testing.T) {
 	// Same key, same value, but the compose file switched to environment:
 	// sourcing -- the file must go away even though the secret itself
 	// still exists.
-	if err := writeSecretFiles(dir, env, composeNoFileSecret); err != nil {
+	if err := writeSecretFiles(dir, env, nil, composeNoFileSecret); err != nil {
 		t.Fatalf("write after switching source: %v", err)
 	}
 	if _, err := os.Stat(secretsDir); !os.IsNotExist(err) {
@@ -154,5 +158,50 @@ func TestEnvValueKeepsPlainValuesAndQuotesTheRest(t *testing.T) {
 		if got := envValue(in); got != want {
 			t.Errorf("envValue(%q) = %s, want %s", in, got, want)
 		}
+	}
+}
+
+// A value the controller marks as binary (a PKCS#12 certificate) is the
+// base64 of a file: the secret file holds the file itself, byte for byte,
+// while an ordinary secret next to it is written as it is.
+func TestWriteSecretFilesDecodesBinaryKeys(t *testing.T) {
+	dir := t.TempDir()
+	pfx := []byte{0x30, 0x82, 0x01, 0x00, 0xff, 0x00, 0x7f, 0x80, 0xfe, '\n', '\r'}
+	compose := "services:\n  app:\n    image: alpine\nsecrets:\n  pfx:\n    file: ./secrets/CERT_PFX\n  pw:\n    file: ./secrets/CERT_PASSWORD\n"
+	env := map[string]string{"CERT_PFX": base64.StdEncoding.EncodeToString(pfx), "CERT_PASSWORD": "Abc1-def.ghi_jkl"}
+
+	if err := writeSecretFiles(dir, env, map[string]bool{"CERT_PFX": true}, compose); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "secrets", "CERT_PFX")); err != nil || !bytes.Equal(got, pfx) {
+		t.Fatalf("CERT_PFX = %x (%v), want the decoded file %x", got, err, pfx)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "secrets", "CERT_PASSWORD")); err != nil || string(got) != "Abc1-def.ghi_jkl" {
+		t.Fatalf("CERT_PASSWORD = %q (%v), want it written as is", got, err)
+	}
+	if info, err := os.Stat(filepath.Join(dir, "secrets", "CERT_PFX")); err == nil && runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Errorf("CERT_PFX mode = %v, want 0600", info.Mode().Perm())
+	}
+}
+
+func TestWriteSecretFilesRefusesBinaryKeyThatIsNotBase64(t *testing.T) {
+	dir := t.TempDir()
+	err := writeSecretFiles(dir, map[string]string{"CERT_PFX": "not base64 !!"}, map[string]bool{"CERT_PFX": true}, composeFileSecret("CERT_PFX"))
+	if err == nil || strings.Contains(err.Error(), "!!") || !strings.Contains(err.Error(), "CERT_PFX") {
+		t.Fatalf("err = %v, want a refusal that names the key without echoing the value", err)
+	}
+}
+
+// Without the marker the value is written as text, which is what an agent
+// that does not know about binary secrets does: the controller refuses to
+// send it a binary one (cf. minAgentForBinarySecrets there).
+func TestWriteSecretFilesWritesUnmarkedValuesAsText(t *testing.T) {
+	dir := t.TempDir()
+	value := base64.StdEncoding.EncodeToString([]byte{0x30, 0x82, 0xff})
+	if err := writeSecretFiles(dir, map[string]string{"CERT_PFX": value}, nil, composeFileSecret("CERT_PFX")); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "secrets", "CERT_PFX")); string(got) != value {
+		t.Fatalf("CERT_PFX = %q, want the text %q", got, value)
 	}
 }

@@ -2,6 +2,11 @@
 
 All notable changes to `wharf-agent` are documented here. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match the `vX.Y.Z` git tags that trigger a release build.
 
+## [0.12.0] - 2026-12-02
+
+### Added
+- **Binary secrets.** When the controller marks a resolved secret as a file (the `binary` field of its answer to `/agent/resolve`, set for a PKCS#12 certificate read with `ref+infisicalcert://`), the agent writes the decoded bytes in `secrets/<KEY>`, mode 0600, instead of the base64 text. A value that is not valid base64 fails the deploy with the key's name, never its content. Everywhere else the value stays the text it was sent as: in `.env`, and in a `*.wharf.tmpl` template, it is the base64, which is all a variable can hold. A controller that sends no `binary` field (every version before 0.23.0) behaves exactly as before. Needs controller 0.23.0 to have any effect. See [Infisical Certificate Manager](https://wharf.forgelab.me/guide/infisical-certificates).
+
 ## [0.11.0] - 2026-12-01
 
 ### Added

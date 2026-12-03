@@ -66,18 +66,22 @@ func TestResolveViaController(t *testing.T) {
 		json.NewDecoder(r.Body).Decode(&req)
 		got.DeploymentID, got.RefsBase64, got.EncBase64 = req.DeploymentID, req.RefsBase64, req.EncBase64
 		json.NewEncoder(w).Encode(map[string]any{
-			"env":   map[string]string{"API_KEY": "k"},
-			"notes": []string{"secrets.enc.yaml keys not referenced (ignored): OTHER"},
+			"env":    map[string]string{"API_KEY": "k", "CERT_PFX": "MAABAg=="},
+			"binary": []string{"CERT_PFX"},
+			"notes":  []string{"secrets.enc.yaml keys not referenced (ignored): OTHER"},
 		})
 	}))
 	defer srv.Close()
 
-	env, notes, err := resolveViaController(srv.Client(), srv.URL, "dep1", []byte("refs"), []byte("enc"))
+	env, binary, notes, err := resolveViaController(srv.Client(), srv.URL, "dep1", []byte("refs"), []byte("enc"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if env["API_KEY"] != "k" || len(notes) != 1 {
 		t.Fatalf("env=%v notes=%v", env, notes)
+	}
+	if len(binary) != 1 || !binary["CERT_PFX"] {
+		t.Fatalf("binary=%v, want only CERT_PFX", binary)
 	}
 	refs, _ := base64.StdEncoding.DecodeString(got.RefsBase64)
 	enc, _ := base64.StdEncoding.DecodeString(got.EncBase64)
@@ -92,7 +96,7 @@ func TestResolveViaControllerSurfacesRefusal(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	env, _, err := resolveViaController(srv.Client(), srv.URL, "dep1", []byte("refs"), nil)
+	env, _, _, err := resolveViaController(srv.Client(), srv.URL, "dep1", []byte("refs"), nil)
 	if err == nil || env != nil {
 		t.Fatalf("env=%v err=%v, want a refusal", env, err)
 	}
