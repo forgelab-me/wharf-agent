@@ -2,6 +2,11 @@
 
 All notable changes to `wharf-agent` are documented here. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match the `vX.Y.Z` git tags that trigger a release build.
 
+## [0.12.1] - 2026-12-02
+
+### Added
+- **A warning when a secret file has no secret behind it.** A compose file that reads `file: ./secrets/API_PFX` while the stack's variable is called something else (`SENTINET_API_PFX`, say) used to deploy up to the container that needs the file, where Docker refused with `bind source path does not exist`, after the containers recreated before it had already been stopped. The deploy output now starts with `warning: the compose file reads ./secrets/API_PFX, but the stack has no secret named API_PFX`, followed by the names the stack does have (names only, never a value). It is a warning, not a refusal: a deploy is never stopped by it, and a file that the repository ships itself, or a path with a `$` that Compose substitutes, is left alone. Applies to Git and local stacks.
+
 ## [0.12.0] - 2026-12-02
 
 ### Added

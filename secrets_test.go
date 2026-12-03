@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -203,5 +204,109 @@ func TestWriteSecretFilesWritesUnmarkedValuesAsText(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(filepath.Join(dir, "secrets", "CERT_PFX")); string(got) != value {
 		t.Fatalf("CERT_PFX = %q, want the text %q", got, value)
+	}
+}
+
+// A compose file that reads ./secrets/X while the stack's variable is called
+// something else makes Compose fail on a missing file, after it has already
+// stopped the containers it recreates. The deploy output says so first.
+
+const composeTwoFileSecrets = `services:
+  app:
+    image: alpine
+secrets:
+  api_manager_pfx:
+    file: ./secrets/API_MANAGER_PFX
+  api_pfx:
+    file: ./secrets/API_PFX
+  from_env:
+    environment: SOME_VAR
+`
+
+func TestMissingFileSecretsNamesTheFilesNothingProvides(t *testing.T) {
+	// the stack has the keys under another name: the exact mistake
+	env := map[string]string{"SENTINET_API_MANAGER_PFX": "v1", "SENTINET_API_PFX": "v2"}
+	got := missingFileSecrets(t.TempDir(), composeTwoFileSecrets, env)
+	if want := "./secrets/API_MANAGER_PFX,./secrets/API_PFX"; strings.Join(got, ",") != want {
+		t.Fatalf("missing = %v, want %s", got, want)
+	}
+}
+
+func TestMissingFileSecretsIgnoresWhatIsProvided(t *testing.T) {
+	env := map[string]string{"API_MANAGER_PFX": "v1", "API_PFX": "v2"}
+	if got := missingFileSecrets(t.TempDir(), composeTwoFileSecrets, env); len(got) != 0 {
+		t.Fatalf("missing = %v, want none when both keys are among the stack's variables", got)
+	}
+	// only one of the two is provided
+	got := missingFileSecrets(t.TempDir(), composeTwoFileSecrets, map[string]string{"API_PFX": "v"})
+	if len(got) != 1 || got[0] != "./secrets/API_MANAGER_PFX" {
+		t.Fatalf("missing = %v, want only ./secrets/API_MANAGER_PFX", got)
+	}
+}
+
+func TestMissingFileSecretsIgnoresAFileTheRepositoryShips(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "certs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "certs", "ca.pem"), []byte("public"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	compose := "secrets:\n  ca:\n    file: ./certs/ca.pem\n  gone:\n    file: ./certs/gone.pem\n"
+	got := missingFileSecrets(dir, compose, nil)
+	if len(got) != 1 || got[0] != "./certs/gone.pem" {
+		t.Fatalf("missing = %v, want only the file that is not there", got)
+	}
+}
+
+func TestMissingFileSecretsLeavesWhatItCannotJudgeAlone(t *testing.T) {
+	for name, compose := range map[string]string{
+		"environment source":     "secrets:\n  s:\n    environment: SOME_VAR\n",
+		"path with substitution": "secrets:\n  s:\n    file: ${SECRETS_DIR}/KEY\n",
+		"no secrets":             "services:\n  app:\n    image: alpine\n",
+		"malformed":              "secrets: [unclosed",
+	} {
+		if got := missingFileSecrets(t.TempDir(), compose, nil); len(got) != 0 {
+			t.Errorf("%s: missing = %v, want none", name, got)
+		}
+	}
+	// the same file declared by two secrets is reported once
+	twice := "secrets:\n  a:\n    file: ./secrets/K\n  b:\n    file: ./secrets/K\n"
+	if got := missingFileSecrets(t.TempDir(), twice, nil); len(got) != 1 {
+		t.Errorf("missing = %v, want the file once", got)
+	}
+}
+
+func TestMissingSecretsNoteListsNamesNeverValues(t *testing.T) {
+	env := map[string]string{"SENTINET_API_PFX": "sk-live-do-not-print", "MSSQL_SA_PASSWORD": "hunter2"}
+	note := missingSecretsNote([]string{"./secrets/API_PFX"}, env)
+
+	for _, want := range []string{
+		"warning: the compose file reads ./secrets/API_PFX, but the stack has no secret named API_PFX",
+		"MSSQL_SA_PASSWORD, SENTINET_API_PFX", // sorted
+	} {
+		if !strings.Contains(note, want) {
+			t.Errorf("note lacks %q:\n%s", want, note)
+		}
+	}
+	for _, secret := range []string{"sk-live-do-not-print", "hunter2"} {
+		if strings.Contains(note, secret) {
+			t.Fatalf("the note leaks a value:\n%s", note)
+		}
+	}
+}
+
+func TestMissingSecretsNoteWithoutSecretsAndWithManyOfThem(t *testing.T) {
+	if note := missingSecretsNote([]string{"./secrets/K"}, nil); !strings.Contains(note, "the stack has no secrets") {
+		t.Errorf("note = %q, want it to say the stack has no secrets", note)
+	}
+
+	many := map[string]string{}
+	for i := 0; i < maxListedSecrets+5; i++ {
+		many[fmt.Sprintf("KEY_%02d", i)] = "v"
+	}
+	note := missingSecretsNote([]string{"./secrets/K"}, many)
+	if !strings.Contains(note, "KEY_00") || strings.Contains(note, fmt.Sprintf("KEY_%02d", maxListedSecrets)) || !strings.Contains(note, ", and 5 more") {
+		t.Errorf("a long list must be cut at %d names with the count left over:\n%s", maxListedSecrets, note)
 	}
 }

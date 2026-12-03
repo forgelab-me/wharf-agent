@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -307,8 +308,13 @@ func runLocalDeploy(cmd commandResponse) (status, output, composeContent string)
 		return "failed", err.Error(), ""
 	}
 
+	notes := ""
+	if missing := missingFileSecrets(dir, cmd.ComposeContent, cmd.Env); len(missing) > 0 {
+		notes = missingSecretsNote(missing, cmd.Env)
+	}
+
 	status, output = runComposeUp(dir, "compose.yaml", cmd.StackID, cmd.RegistryAuths)
-	output += removeEnvFile(dir)
+	output = notes + output + removeEnvFile(dir)
 	return status, output, cmd.ComposeContent
 }
 
@@ -440,6 +446,12 @@ func runGitDeploy(client *http.Client, controllerURL string, cmd commandResponse
 		if err := writeSecretFiles(dir, env, binary, composeContent); err != nil {
 			return "failed", err.Error(), composeContent
 		}
+	}
+	// Compose fails on a file: secret that does not exist, after having
+	// stopped the containers it recreates before the one that needs it: say
+	// so up front, when the name is the likely culprit.
+	if missing := missingFileSecrets(composeDir, composeContent, env); len(missing) > 0 {
+		notes += missingSecretsNote(missing, env)
 	}
 
 	status, output = runComposeUp(dir, cmd.ComposePath, cmd.StackID, cmd.RegistryAuths)
@@ -597,6 +609,71 @@ func fileSecretKeys(composeContent string) map[string]bool {
 		used[filepath.Base(secret.File)] = true
 	}
 	return used
+}
+
+// missingFileSecrets lists the "file:" secrets of a compose file that will
+// have no file to mount, as the compose file spells them (./secrets/<KEY>):
+// the name after the last "/" is not one of the stack's variables, so
+// writeSecretFiles wrote nothing for it, and no file is there already (a
+// repository may ship a non-secret file of its own). projectDir is where
+// Compose resolves a relative path from. A path with a "$" is left alone,
+// as Compose substitutes it and this cannot. Called after writeSecretFiles.
+func missingFileSecrets(projectDir, composeContent string, env map[string]string) []string {
+	var doc composeSecretsDoc
+	if err := yaml.Unmarshal([]byte(composeContent), &doc); err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var missing []string
+	for _, secret := range doc.Secrets {
+		file := secret.File
+		if file == "" || strings.Contains(file, "$") || seen[file] {
+			continue
+		}
+		seen[file] = true
+		if _, provided := env[filepath.Base(file)]; provided {
+			continue
+		}
+		path := file
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(projectDir, path)
+		}
+		if _, err := os.Stat(path); err == nil {
+			continue
+		}
+		missing = append(missing, file)
+	}
+	sort.Strings(missing)
+	return missing
+}
+
+// maxListedSecrets caps how many of the stack's variable names a warning lists.
+const maxListedSecrets = 30
+
+// missingSecretsNote words the warning for missingFileSecrets: what the
+// compose file reads, and the names the stack does have so that the likely
+// typo is visible. Names only, never a value.
+func missingSecretsNote(missing []string, env map[string]string) string {
+	var b strings.Builder
+	for _, file := range missing {
+		fmt.Fprintf(&b, "warning: the compose file reads %s, but the stack has no secret named %s, so Compose will not find that file\n", file, filepath.Base(file))
+	}
+	names := make([]string, 0, len(env))
+	for name := range env {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	if len(names) == 0 {
+		b.WriteString("note: the stack has no secrets\n")
+		return b.String()
+	}
+	more := ""
+	if len(names) > maxListedSecrets {
+		more = fmt.Sprintf(", and %d more", len(names)-maxListedSecrets)
+		names = names[:maxListedSecrets]
+	}
+	fmt.Fprintf(&b, "note: the name after ./secrets/ has to be one of the stack's secrets: %s%s\n", strings.Join(names, ", "), more)
+	return b.String()
 }
 
 // writeSecretFiles writes one file under dir/secrets/ for each key the
