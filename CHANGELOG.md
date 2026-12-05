@@ -2,6 +2,11 @@
 
 All notable changes to `wharf-agent` are documented here. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match the `vX.Y.Z` git tags that trigger a release build.
 
+## [Unreleased] (0.13.0)
+
+### Added
+- **The deployment waits while a certificate is being issued.** When the controller answers `/agent/resolve` with `202` (a `ref+infisicalcert://` certificate that does not exist yet is being issued by the connection's issuer), the agent no longer treats it as a refusal: it asks again after `retry_after` (kept between 2 and 30 seconds) until the controller answers for good, the way a pod waits for its Secret. Nothing is written or started meanwhile. What it waits for is in the deployment's output, once when it changes and when the wait ends. The controller sets the limit (`give_up_at`, ten minutes) and answers with a refusal when it is over; the agent stops on its own after thirty minutes whatever it hears. Needs a controller that has an issuer configured (see the server's changelog) to have any effect: without one it never sees a `202` and behaves exactly as before. The controller never makes an older agent wait, so this version is the first it will ask for a certificate on behalf of.
+
 ## [0.12.1] - 2026-12-02
 
 ### Added

@@ -411,9 +411,12 @@ func runGitDeploy(client *http.Client, controllerURL string, cmd commandResponse
 		if err != nil {
 			return "failed", "read " + encFileName + ": " + err.Error(), composeContent
 		}
-		resolved, binaryKeys, resolveNotes, err := resolveViaController(client, controllerURL, cmd.DeploymentID, refs, enc)
+		// A certificate that is being issued makes this wait (up to what the
+		// controller allows), and says so in the deployment's output.
+		resolved, binaryKeys, resolveNotes, err := resolveWaiting(client, controllerURL, cmd.DeploymentID, refs, enc,
+			func(msg string) { notes += "note: " + msg + "\n" })
 		if err != nil {
-			return "failed", "resolve " + refsFileName + ": " + err.Error(), composeContent
+			return "failed", notes + "resolve " + refsFileName + ": " + err.Error(), composeContent
 		}
 		env, binary, haveSecrets = resolved, binaryKeys, true
 		for _, n := range resolveNotes {
