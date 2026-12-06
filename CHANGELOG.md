@@ -2,6 +2,11 @@
 
 All notable changes to `wharf-agent` are documented here. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match the `vX.Y.Z` git tags that trigger a release build.
 
+## [0.14.0] - 2026-12-06
+
+### Added
+- **Several compose files.** A deployment command's `compose_paths` lists the compose files of a Git stack; every deploy, pull and teardown passes them to `docker compose` as `-f a -f b`, in order. The first file is the project folder (`secrets.refs.yaml`, `secrets.enc.yaml`, `*.wharf.tmpl` and `./secrets/KEY` are looked for there). What the agent reports to the controller for the deployment is the single file as it is, or, for several, a merged reading copy (maps merged, later values replacing earlier ones, a service's labels merged key by key, no interpolation, so no secret value can reach it); docker compose itself always gets the real files. A controller older than 0.29.0 sends only `compose_path`, which works as before. Needs controller 0.29.0 to be used.
+
 ## [0.13.0] - 2026-12-06
 
 ### Added

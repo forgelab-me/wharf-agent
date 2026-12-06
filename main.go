@@ -56,6 +56,7 @@ type commandResponse struct {
 	RepoURL        string                  `json:"repo_url"`
 	Branch         string                  `json:"branch"`
 	ComposePath    string                  `json:"compose_path"`
+	ComposePaths   []string                `json:"compose_paths"` // every compose file in docker compose order; empty from a controller older than 0.29.0
 	AuthKind       string                  `json:"auth_kind"`
 	SSHPrivateKey  string                  `json:"ssh_private_key"`
 	HTTPUsername   string                  `json:"http_username"`
@@ -263,23 +264,31 @@ func checkAndRunCommand(client *http.Client, controllerURL string) {
 // clone (the directory persists until the *next* deploy's cleanup).
 func runComposeDown(cmd commandResponse) (status, output string) {
 	dir := filepath.Join(stacksDir, cmd.StackID)
-	composeFile := "compose.yaml"
+	files := []string{"compose.yaml"}
 	if cmd.SourceType == "git" {
-		composeFile = cmd.ComposePath
+		files = composeFiles(cmd)
 	} else if cmd.ComposeContent != "" {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return "failed", "create stack directory: " + err.Error()
 		}
-		if err := os.WriteFile(filepath.Join(dir, composeFile), []byte(cmd.ComposeContent), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, files[0]), []byte(cmd.ComposeContent), 0o644); err != nil {
 			return "failed", "write compose file: " + err.Error()
 		}
 	}
 
-	if _, err := os.Stat(filepath.Join(dir, composeFile)); err != nil {
+	// Whatever is left from the last clone: a file that is gone is left out, but
+	// without the first one there is nothing to tear down.
+	var present []string
+	for _, f := range files {
+		if _, err := os.Stat(filepath.Join(dir, f)); err == nil {
+			present = append(present, f)
+		}
+	}
+	if len(present) == 0 || present[0] != files[0] {
 		return "succeeded", "nothing local found for this stack on this host — nothing to tear down"
 	}
 
-	return runComposeDownCmd(dir, composeFile, cmd.StackID)
+	return runComposeDownCmd(dir, present, cmd.StackID)
 }
 
 // runLocalDeploy writes the compose file, a transient ".env" covering
@@ -313,7 +322,7 @@ func runLocalDeploy(cmd commandResponse) (status, output, composeContent string)
 		notes = missingSecretsNote(missing, cmd.Env)
 	}
 
-	status, output = runComposeUp(dir, "compose.yaml", cmd.StackID, cmd.RegistryAuths)
+	status, output = runComposeUp(dir, []string{"compose.yaml"}, cmd.StackID, cmd.RegistryAuths)
 	output = notes + output + removeEnvFile(dir)
 	return status, output, cmd.ComposeContent
 }
@@ -385,12 +394,26 @@ func runGitDeploy(client *http.Client, controllerURL string, cmd commandResponse
 		return "failed", "git clone: " + out + "\n" + err.Error(), ""
 	}
 
-	composeFullPath := filepath.Join(dir, cmd.ComposePath)
-	composeBytes, err := os.ReadFile(composeFullPath)
-	if err != nil {
-		return "failed", "read compose file: " + err.Error(), ""
+	files := composeFiles(cmd)
+	if len(files) == 0 {
+		return "failed", "read compose file: this stack has no compose file path", ""
 	}
-	composeContent = string(composeBytes)
+	// The first file fixes the project directory, as it does for docker compose.
+	composeFullPath := filepath.Join(dir, files[0])
+	contents := make([]string, 0, len(files))
+	for _, f := range files {
+		b, err := os.ReadFile(filepath.Join(dir, f))
+		if err != nil {
+			return "failed", "read compose file: " + err.Error(), ""
+		}
+		contents = append(contents, string(b))
+	}
+	// One file is used as it is; several become the document the controller reads
+	// images and labels from (docker compose still gets the real files).
+	composeContent, err := mergeComposeFiles(contents)
+	if err != nil {
+		return "failed", err.Error(), ""
+	}
 
 	composeDir := filepath.Dir(composeFullPath)
 	refs, hasRefs, err := readRepoFile(filepath.Join(composeDir, refsFileName))
@@ -454,7 +477,7 @@ func runGitDeploy(client *http.Client, controllerURL string, cmd commandResponse
 		notes += missingSecretsNote(missing, env)
 	}
 
-	status, output = runComposeUp(dir, cmd.ComposePath, cmd.StackID, cmd.RegistryAuths)
+	status, output = runComposeUp(dir, files, cmd.StackID, cmd.RegistryAuths)
 	output = notes + output + removeEnvFile(dir)
 	return status, output, composeContent
 }
@@ -767,14 +790,15 @@ func writeSecretFiles(dir string, env map[string]string, binary map[string]bool,
 // stack restarting on every deploy rather than only the ones that
 // changed -- acceptable for the small, self-hosted stacks Wharf targets,
 // and a predictable rule beats a clever one that occasionally lies.
-func runComposeUp(dir, composeFile, stackID string, registryAuths map[string]registryAuth) (status, output string) {
+func runComposeUp(dir string, composeFiles []string, stackID string, registryAuths map[string]registryAuth) (status, output string) {
 	loginOut := dockerLogin(registryAuths)
 
-	pullCmd := exec.Command("docker", "compose", "-f", composeFile, "-p", stackID, "pull", "--ignore-pull-failures")
+	pullArgs := append(append([]string{"compose"}, composeFileArgs(composeFiles)...), "-p", stackID, "pull", "--ignore-pull-failures")
+	pullCmd := exec.Command("docker", pullArgs...)
 	pullCmd.Dir = dir
 	pullOut, _ := pullCmd.CombinedOutput()
 
-	status, output = runCompose(dir, composeFile, stackID, "up", "-d", "--remove-orphans", "--force-recreate")
+	status, output = runCompose(dir, composeFiles, stackID, "up", "-d", "--remove-orphans", "--force-recreate")
 	return status, loginOut + string(pullOut) + output
 }
 
@@ -801,12 +825,13 @@ func dockerLogin(auths map[string]registryAuth) string {
 	return out.String()
 }
 
-func runComposeDownCmd(dir, composeFile, stackID string) (status, output string) {
-	return runCompose(dir, composeFile, stackID, "down")
+func runComposeDownCmd(dir string, composeFiles []string, stackID string) (status, output string) {
+	return runCompose(dir, composeFiles, stackID, "down")
 }
 
-func runCompose(dir, composeFile, stackID string, args ...string) (status, output string) {
-	fullArgs := append([]string{"compose", "-f", composeFile, "-p", stackID}, args...)
+func runCompose(dir string, composeFiles []string, stackID string, args ...string) (status, output string) {
+	fullArgs := append(append([]string{"compose"}, composeFileArgs(composeFiles)...), "-p", stackID)
+	fullArgs = append(fullArgs, args...)
 	execCmd := exec.Command("docker", fullArgs...)
 	execCmd.Dir = dir
 	out, err := execCmd.CombinedOutput()
