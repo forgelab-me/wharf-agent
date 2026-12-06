@@ -92,6 +92,9 @@ type tunnelMessage struct {
 	// Volume backups: the destination, the volumes, what to do (cf. backup.go).
 	Backup *backupRequest `json:"backup,omitempty"`
 
+	// "events" (agent -> controller): what happened to containers, cf. events.go.
+	Events []containerEvent `json:"events,omitempty"`
+
 	// "command_result" (agent -> controller)
 	OK     bool   `json:"ok,omitempty"`
 	Output string `json:"output,omitempty"`
@@ -109,6 +112,9 @@ const stateResyncInterval = 45 * time.Second
 func runHostStateTunnel(httpClient *http.Client, controllerURL string) {
 	setBackupReporter(httpClient, controllerURL)
 	reapBackupLeftovers()
+	// One watcher for the life of the process, not one per connection: the
+	// auto-heal must keep working while the tunnel is down (cf. events.go).
+	go watchEvents(context.Background(), hostEvents)
 	tunnelURL := strings.Replace(controllerURL, "https://", "wss://", 1) + "/agent/tunnel"
 	for {
 		if err := tunnelOnce(httpClient, tunnelURL); err != nil {
@@ -120,7 +126,7 @@ func runHostStateTunnel(httpClient *http.Client, controllerURL string) {
 
 func tunnelOnce(httpClient *http.Client, tunnelURL string) error {
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel() // also kills this connection's docker events subprocess
+	defer cancel()
 
 	conn, _, err := websocket.Dial(ctx, tunnelURL, &websocket.DialOptions{HTTPClient: httpClient})
 	if err != nil {
@@ -150,10 +156,25 @@ func tunnelOnce(httpClient *http.Client, tunnelURL string) error {
 		}
 	}()
 
-	changed := make(chan struct{}, 1)
-	go watchDockerEvents(ctx, changed)
+	changed := hostEvents.changed
 
 	arch := dockerArch()
+
+	// Events are sent apart from the state, as soon as there are some; a
+	// failed write puts them back, so a dropped tunnel loses none.
+	flushEvents := func() error {
+		evs := hostEvents.take()
+		if len(evs) == 0 {
+			return nil
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if err := wsjson.Write(ctx, conn, tunnelMessage{Type: "events", Events: evs}); err != nil {
+			hostEvents.putBack(evs)
+			return err
+		}
+		return nil
+	}
 
 	send := func() error {
 		containers, err := dockerPsSnapshot()
@@ -188,6 +209,13 @@ func tunnelOnce(httpClient *http.Client, tunnelURL string) error {
 	if err := send(); err != nil {
 		return fmt.Errorf("initial snapshot: %w", err)
 	}
+	hostEvents.kick() // whatever waited while the tunnel was down
+
+	eventsTimer := time.NewTimer(0)
+	if !eventsTimer.Stop() {
+		<-eventsTimer.C
+	}
+	defer eventsTimer.Stop()
 
 	ticker := time.NewTicker(stateResyncInterval)
 	defer ticker.Stop()
@@ -208,6 +236,13 @@ func tunnelOnce(httpClient *http.Client, tunnelURL string) error {
 			debounce.Reset(300 * time.Millisecond)
 		case <-debounce.C:
 			if err := send(); err != nil {
+				return fmt.Errorf("write: %w", err)
+			}
+		case <-hostEvents.pending:
+			// A short wait groups the events of one burst into one message.
+			eventsTimer.Reset(300 * time.Millisecond)
+		case <-eventsTimer.C:
+			if err := flushEvents(); err != nil {
 				return fmt.Errorf("write: %w", err)
 			}
 		case <-ticker.C:
@@ -399,48 +434,6 @@ func handleVolumeCommand(msg tunnelMessage) ([]byte, error) {
 			"sh", "-c", `rm -rf -- "$1"`, "sh", msg.Path).CombinedOutput()
 	default:
 		return nil, fmt.Errorf("unknown volume action %q", msg.Action)
-	}
-}
-
-// watchDockerEvents streams `docker events` (containers, images, volumes
-// and networks -- a create/remove should refresh the networks list the
-// same way a start/stop refreshes containers) and signals changed on
-// every one. The channel is buffered 1 and a pending signal is left
-// alone if one's already queued, since the caller only cares that
-// *something* changed, not how many times or of which kind -- one
-// send() always refreshes all four snapshots together anyway. Restarts
-// the subprocess if it ever exits; stops (and kills the subprocess) when
-// ctx is cancelled.
-func watchDockerEvents(ctx context.Context, changed chan<- struct{}) {
-	for ctx.Err() == nil {
-		cmd := exec.CommandContext(ctx, "docker", "events",
-			"--filter", "type=container", "--filter", "type=image",
-			"--filter", "type=volume", "--filter", "type=network", "--format", "{{json .}}")
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			log.Println("tunnel: docker events pipe:", err)
-			time.Sleep(3 * time.Second)
-			continue
-		}
-		if err := cmd.Start(); err != nil {
-			log.Println("tunnel: docker events start:", err)
-			time.Sleep(3 * time.Second)
-			continue
-		}
-
-		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			select {
-			case changed <- struct{}{}:
-			default:
-			}
-		}
-		cmd.Wait()
-
-		if ctx.Err() == nil {
-			log.Println("tunnel: docker events stream ended, restarting in 3s")
-			time.Sleep(3 * time.Second)
-		}
 	}
 }
 

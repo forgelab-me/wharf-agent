@@ -2,6 +2,15 @@
 
 All notable changes to `wharf-agent` are documented here. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match the `vX.Y.Z` git tags that trigger a release build.
 
+## [0.13.0] - 2026-12-06
+
+### Added
+- **The agent now reads its host's `docker events` for what they say, not only as a signal that something changed.** It keeps the container events worth a journal entry — out of memory, crashed (died with a non-zero code without a kill before it), exited, stopped (a die right after a kill: `docker stop`, `compose down`, a redeploy), started, unhealthy, healthy — and sends them to the controller in a new `events` message, grouped over 300 ms. They are queued in memory (1 000 at most, oldest dropped) while the tunnel is down and sent on reconnection; if the `docker events` stream itself ends, it is restarted with `--since` the last event seen. Needs controller 0.28.0 to show anything: an older controller logs the message as unknown.
+- **Auto-heal.** A container carrying the label `wharf.heal: restart` is restarted when it turns `unhealthy`, after checking with `docker inspect` that it still exists and is still unhealthy. `wharf.heal.max: N` (1–100, default 3) caps the restarts per 30 minutes: past it the agent stops and reports `heal_gave_up` once. Events older than two minutes (a replay) never trigger a restart. Works with the tunnel down or the controller stopped, since the decision is made on the host. A restart only: the container is never recreated.
+
+### Changed
+- The `docker events` watcher lives for the whole process instead of one tunnel connection, so an auto-heal does not stop when the tunnel drops. The state resync is unchanged.
+
 ## [0.12.1] - 2026-12-02
 
 ### Added
