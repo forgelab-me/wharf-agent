@@ -2,6 +2,16 @@
 
 All notable changes to `wharf-agent` are documented here. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match the `vX.Y.Z` git tags that trigger a release build.
 
+## [0.15.0] - 2026-12-06
+
+### Added
+- **S3 as a backup destination.** A backup request whose destination has `kind: "s3"` (`endpoint`, `bucket`, `region`, `access_key`, `secret_key`, `ca_pem`, and `subdir` as the prefix) is run through restic's own S3 backend: the helper container gets `RESTIC_REPOSITORY=s3:<endpoint>/<bucket>/<prefix>/<host>` and `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` by name (`-e NAME`, the values live in the docker CLI's environment, never on a command line), and **no share volume is created**: there is nothing to mount, so a host needs nothing but a route to the endpoint. A private CA (`ca_pem`, public data) is written to a file inside the helper, which then runs restic with `--cacert`. The secret key is scrubbed from everything the agent reports or logs. A destination without `kind` is a SMB share, exactly as before; the SMB code path is unchanged. Tested against a real versitygw, over plain HTTP and over HTTPS with a private CA. Needs controller 0.30.0 to be used.
+- **A wrong key, a missing bucket or an unreachable endpoint is reported in seconds.** restic retries a failing S3 request for fifteen minutes. The commands that open or create the repository (`cat config`, `init`) are now stopped after three retries and what restic last said is turned into a sentence: *the endpoint refused the secret key*, *does not know this access key*, *the bucket does not exist (initializing the repository creates it)*, *the keys are not allowed to use this bucket*. A backup, restore or retention run is not cut short: a network blip in the middle of a long transfer still gets restic's patience.
+- `restic init` on an S3 destination creates the bucket when it is missing, as restic does.
+
+### Notes
+- There is no write probe on an S3 destination (the share check writes and removes a file). The test reads the repository's config, which proves the endpoint, the TLS chain, the keys and the bucket; a key that may read but not write is found by the first initialization or backup.
+
 ## [0.14.0] - 2026-12-06
 
 ### Added

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -115,6 +116,212 @@ func TestHelperArgumentsNeverHoldASecret(t *testing.T) {
 	}
 	if !strings.Contains(resticImage, "@sha256:") {
 		t.Error("the helper image is pinned by digest")
+	}
+}
+
+func goodS3Dest() backupDestination {
+	return backupDestination{Kind: "s3", Endpoint: "https://s3.example.lan:7070", Bucket: "wharf-backups", Subdir: "prod",
+		Region: "eu-west-1", AccessKey: "AKIAEXAMPLE", SecretKey: "s3-secret-key", RepoDir: "h1", RepoPassword: "repo-pw"}
+}
+
+func TestValidateS3Destination(t *testing.T) {
+	if err := validateDestination(goodS3Dest()); err != nil {
+		t.Fatalf("a good S3 destination: %v", err)
+	}
+	for name, mutate := range map[string]func(*backupDestination){
+		"endpoint without a scheme": func(d *backupDestination) { d.Endpoint = "s3.example.lan" },
+		"endpoint with a path":      func(d *backupDestination) { d.Endpoint = "https://s3.example.lan/bucket" },
+		"endpoint with credentials": func(d *backupDestination) { d.Endpoint = "https://user:pw@s3.example.lan" },
+		"endpoint with a query":     func(d *backupDestination) { d.Endpoint = "https://s3.example.lan?x=1" },
+		"other scheme":              func(d *backupDestination) { d.Endpoint = "ftp://s3.example.lan" },
+		"bucket in capitals":        func(d *backupDestination) { d.Bucket = "Wharf" },
+		"bucket too short":          func(d *backupDestination) { d.Bucket = "ab" },
+		"bucket with a slash":       func(d *backupDestination) { d.Bucket = "a/b/c" },
+		"bucket with two dots":      func(d *backupDestination) { d.Bucket = "my..bucket" },
+		"prefix going up":           func(d *backupDestination) { d.Subdir = "a/../b" },
+		"absolute prefix":           func(d *backupDestination) { d.Subdir = "/prod" },
+		"region with a space":       func(d *backupDestination) { d.Region = "eu west" },
+		"no access key":             func(d *backupDestination) { d.AccessKey = "" },
+		"space in the access key":   func(d *backupDestination) { d.AccessKey = "a b" },
+		"no secret key":             func(d *backupDestination) { d.SecretKey = "" },
+		"newline in the secret key": func(d *backupDestination) { d.SecretKey = "a\nb" },
+		"repo dir with a slash":     func(d *backupDestination) { d.RepoDir = "a/b" },
+		"no repo password":          func(d *backupDestination) { d.RepoPassword = "" },
+		"a CA that is not a PEM":    func(d *backupDestination) { d.CAPEM = "hello" },
+		"a CA with a plain endpoint": func(d *backupDestination) {
+			d.Endpoint = "http://s3.example.lan:7070"
+			d.CAPEM = "-----BEGIN CERTIFICATE-----\nx"
+		},
+		"unknown destination type": func(d *backupDestination) { d.Kind = "ftp" },
+	} {
+		d := goodS3Dest()
+		mutate(&d)
+		if err := validateDestination(d); err == nil {
+			t.Errorf("%s must be refused", name)
+		}
+	}
+	for name, mutate := range map[string]func(*backupDestination){
+		"no prefix, no region":    func(d *backupDestination) { d.Subdir, d.Region = "", "" },
+		"an IP and a plain port":  func(d *backupDestination) { d.Endpoint = "http://192.168.1.20:7070" },
+		"an IPv6 endpoint":        func(d *backupDestination) { d.Endpoint = "http://[fd00::1]:7070" },
+		"a private CA over https": func(d *backupDestination) { d.CAPEM = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n" },
+	} {
+		d := goodS3Dest()
+		mutate(&d)
+		if err := validateDestination(d); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// the SMB fields mean nothing for S3 and are not checked
+	if err := validateDestination(backupDestination{Kind: "s3"}); err == nil {
+		t.Error("an empty S3 destination must be refused")
+	}
+}
+
+func TestS3RepoPathAndEnvironment(t *testing.T) {
+	d := goodS3Dest()
+	if got := repoPath(d); got != "s3:https://s3.example.lan:7070/wharf-backups/prod/h1" {
+		t.Errorf("repoPath = %q", got)
+	}
+	d.Subdir = ""
+	if got := repoPath(d); got != "s3:https://s3.example.lan:7070/wharf-backups/h1" {
+		t.Errorf("repoPath without a prefix = %q", got)
+	}
+	env := strings.Join(resticEnv(goodS3Dest()), "\n")
+	for _, want := range []string{"AWS_ACCESS_KEY_ID=AKIAEXAMPLE", "AWS_SECRET_ACCESS_KEY=s3-secret-key", "AWS_DEFAULT_REGION=eu-west-1", "RESTIC_PASSWORD=repo-pw"} {
+		if !strings.Contains(env, want) {
+			t.Errorf("the environment lacks %q", want)
+		}
+	}
+	if smb := strings.Join(resticEnv(goodDest()), "\n"); strings.Contains(smb, "AWS_") {
+		t.Error("a share destination must not carry S3 variables")
+	}
+}
+
+func TestS3HelperMountsNothingAndKeepsSecretsOffTheCommandLine(t *testing.T) {
+	d := goodS3Dest()
+	s := &backupSession{req: backupRequest{Dest: d, HostTag: "wharf-h1"}, prefix: "wharf-bk-r1"}
+	args := s.dockerRunArgs("wharf-bk-r1-1", []string{"blog_data:/volumes/blog_data:ro"}, []string{"backup", "/volumes/blog_data"})
+	joined := strings.Join(args, " ")
+	for _, secret := range []string{"s3-secret-key", "repo-pw", "AKIAEXAMPLE"} {
+		if strings.Contains(joined, secret) {
+			t.Errorf("the arguments of docker run, visible in the host's process list, hold %q: %s", secret, joined)
+		}
+	}
+	for _, want := range []string{"-e AWS_ACCESS_KEY_ID", "-e AWS_SECRET_ACCESS_KEY", "-e AWS_DEFAULT_REGION", "-v blog_data:/volumes/blog_data:ro", resticImage + " backup /volumes/blog_data"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q in %s", want, joined)
+		}
+	}
+	if strings.Contains(joined, ":/repo") || strings.Contains(joined, "--entrypoint") {
+		t.Errorf("an S3 helper mounts no share and keeps restic's entrypoint without a CA: %s", joined)
+	}
+
+	// with a private CA the helper writes it to a file, then becomes restic
+	d.CAPEM = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+	s.req.Dest = d
+	joined = strings.Join(s.dockerRunArgs("n", nil, []string{"snapshots", "--json"}), " ")
+	for _, want := range []string{"-e WHARF_CA_PEM", "--entrypoint sh", "--cacert /tmp/wharf-ca.pem", "snapshots --json"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q in %s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "MIIB") {
+		t.Error("the certificate travels in the environment, not on the command line")
+	}
+}
+
+func TestS3FailuresAreTranslatedFromWhatResticReports(t *testing.T) {
+	cases := map[string]string{
+		"Stat(<config/>) returned error, retrying after 1.1s: Stat: The request signature we calculated does not match the signature you provided.": "refused the secret key",
+		"Stat(<config/>) returned error, retrying after 1.2s: Stat: The AWS Access Key Id you provided does not exist in our records.":              "does not know this access key",
+		"Stat(<config/>) returned error, retrying after 1m17.3s: Stat: The specified bucket does not exist.":                                        "bucket does not exist",
+		"Stat(<config/>) returned error, retrying after 2s: Stat: Access Denied.":                                                                   "not allowed to use this bucket",
+		"Stat(<config/>) returned error, retrying after 2s: client.GetObject: dial tcp 10.0.0.9:7070: i/o timeout":                                  "cannot be used: client.GetObject: dial tcp",
+	}
+	for stderr, want := range cases {
+		o := resticOut{Exit: 1, Stderr: "noise\n" + stderr + "\n"}
+		code, msg := classify(o)
+		if code != codeRestic || !strings.Contains(msg, want) {
+			t.Errorf("%q → %s %q, want it to contain %q", stderr, code, msg, want)
+		}
+	}
+	if s3Reason("Fatal: something else") != "" {
+		t.Error("only restic's retry lines are translated")
+	}
+	// the last reason wins: it is the most recent state of the endpoint
+	if got := s3Reason("x retrying after 1s: Stat: The specified bucket does not exist.\ny retrying after 2s: Stat: Access Denied.\n"); !strings.Contains(got, "not allowed") {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestRetryWatcherCancelsAfterTheLimitAndPassesOutputThrough(t *testing.T) {
+	var sink bytes.Buffer
+	cancelled := 0
+	w := &retryWatcher{dst: &sink, limit: 3, cancel: func() { cancelled++ }}
+	line := []byte("Stat(<config/>) returned error, retrying after 1s: Stat: boom\n")
+	w.Write(line)
+	w.Write([]byte("unrelated\n"))
+	w.Write(line)
+	if w.tripped() || cancelled != 0 {
+		t.Fatal("two retries are within the limit")
+	}
+	w.Write(line)
+	w.Write(line)
+	if !w.tripped() || cancelled != 1 {
+		t.Fatalf("tripped=%v cancelled=%d: it must cancel once", w.tripped(), cancelled)
+	}
+	if strings.Count(sink.String(), "retrying after") != 4 || !strings.Contains(sink.String(), "unrelated") {
+		t.Errorf("the output must pass through: %q", sink.String())
+	}
+}
+
+func TestOnlyCommandsThatOpenTheRepositoryFailFast(t *testing.T) {
+	for args, want := range map[string]bool{
+		"cat config": true, "init": true,
+		"backup --json /volumes/x": false, "snapshots --json": false, "restore abc": false, "forget --prune": false, "cat snapshot": false,
+	} {
+		if got := opensRepository(strings.Fields(args)); got != want {
+			t.Errorf("opensRepository(%q) = %v", args, got)
+		}
+	}
+}
+
+// The controller's JSON for an S3 destination (server/backup_protocol.go), as it is sent.
+func TestTheControllersS3JSONIsWhatTheAgentReads(t *testing.T) {
+	raw := `{"run_id":"r1","dest":{"kind":"s3","endpoint":"https://s3.example.lan:7070","bucket":"wharf-backups","region":"eu-west-1",
+		"access_key":"AKIAEXAMPLE","secret_key":"s3-secret-key","ca_pem":"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+		"server":"","share":"","subdir":"prod","version":"","username":"","password":"","repo_dir":"h1","repo_password":"repo-pw"},"host_tag":"wharf-h1"}`
+	var req backupRequest
+	if err := json.Unmarshal([]byte(raw), &req); err != nil {
+		t.Fatal(err)
+	}
+	want := goodS3Dest()
+	want.CAPEM = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+	if req.Dest != want {
+		t.Errorf("dest = %+v\nwant   %+v", req.Dest, want)
+	}
+	if err := validateRequest(req, false); err != nil {
+		t.Errorf("the controller's request is valid for the agent: %v", err)
+	}
+	// 0.14 and older controllers send no kind: a share
+	var old backupRequest
+	json.Unmarshal([]byte(`{"dest":{"server":"nas","share":"b","version":"3.0","username":"u","password":"p","repo_dir":"h1","repo_password":"r"},"host_tag":"wharf-h1"}`), &old)
+	if old.Dest.isS3() || validateRequest(old, false) != nil {
+		t.Errorf("a request without kind is a share: %+v", old.Dest)
+	}
+}
+
+func TestClosingASessionWithoutAVolumeRunsNothing(t *testing.T) {
+	// an S3 session has no share volume: Close must not call `docker volume rm ""`
+	(&backupSession{req: backupRequest{Dest: goodS3Dest()}, prefix: "wharf-bk-r1"}).Close()
+}
+
+func TestScrubHidesTheS3SecretKey(t *testing.T) {
+	d := goodS3Dest()
+	got := scrub("request signed with s3-secret-key and repo-pw failed", d.secrets()...)
+	if strings.Contains(got, "s3-secret-key") || strings.Contains(got, "repo-pw") {
+		t.Errorf("scrub = %q", got)
 	}
 }
 

@@ -39,17 +39,38 @@ const (
 	backupRunTimeout   = 12 * time.Hour
 )
 
-// backupDestination is a SMB share and the restic repository on it.
+// backupDestination is a SMB share or an S3 bucket, and the restic repository on it.
 type backupDestination struct {
+	Kind         string `json:"kind,omitempty"` // "smb" (also when empty: what 0.14 and older send) or "s3"
 	Server       string `json:"server"`
 	Share        string `json:"share"`
-	Subdir       string `json:"subdir,omitempty"`
+	Subdir       string `json:"subdir,omitempty"` // a folder in the share, or a prefix in the bucket
 	Version      string `json:"version"`
 	Username     string `json:"username"`
 	Password     string `json:"password"`
 	Domain       string `json:"domain,omitempty"`
 	RepoDir      string `json:"repo_dir"`      // one repository per host, under Subdir
 	RepoPassword string `json:"repo_password"` // restic's own password: losing it loses the backups
+
+	// S3 (Kind "s3"): restic's own S3 backend, so nothing is mounted
+	Endpoint  string `json:"endpoint,omitempty"` // http(s)://host[:port], no path
+	Bucket    string `json:"bucket,omitempty"`
+	Region    string `json:"region,omitempty"`
+	AccessKey string `json:"access_key,omitempty"`
+	SecretKey string `json:"secret_key,omitempty"`
+	CAPEM     string `json:"ca_pem,omitempty"` // a private CA that signed the endpoint's certificate (public data, not a secret)
+}
+
+const (
+	kindSMB = "smb"
+	kindS3  = "s3"
+)
+
+func (d backupDestination) isS3() bool { return d.Kind == kindS3 }
+
+// secrets are the values scrubbed from anything shown or logged.
+func (d backupDestination) secrets() []string {
+	return []string{d.Password, d.RepoPassword, d.SecretKey}
 }
 
 type retentionPolicy struct {
@@ -104,7 +125,69 @@ func validateCredentialText(what, v string) error {
 	return nil
 }
 
+var (
+	s3EndpointRe = regexp.MustCompile(`^https?://([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?$`)
+	s3BucketRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+	s3RegionRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,30}$`)
+	s3KeyRe      = regexp.MustCompile(`^[\x21-\x7e]{1,256}$`) // printable, no space: it travels as an environment variable
+)
+
+// validateS3 checks what ends up in the restic repository string and in the
+// helper's environment.
+func validateS3(d backupDestination) error {
+	if !s3EndpointRe.MatchString(d.Endpoint) {
+		return errors.New("the endpoint must look like https://host or http://host:port, with no path")
+	}
+	if !s3BucketRe.MatchString(d.Bucket) || strings.Contains(d.Bucket, "..") {
+		return errors.New("the bucket name must be 3 to 63 lowercase letters, digits, dots or dashes")
+	}
+	if d.Subdir != "" {
+		if !subdirRe.MatchString(d.Subdir) {
+			return errors.New("the prefix must be plain path segments (letters, digits, . _ -), without ..")
+		}
+		for _, seg := range strings.Split(d.Subdir, "/") {
+			if seg == ".." || seg == "." {
+				return errors.New("the prefix must not contain . or .. segments")
+			}
+		}
+	}
+	if d.Region != "" && !s3RegionRe.MatchString(d.Region) {
+		return errors.New("the region has characters a region cannot have")
+	}
+	if !s3KeyRe.MatchString(d.AccessKey) {
+		return errors.New("the access key is missing or has spaces or control characters")
+	}
+	if !s3KeyRe.MatchString(d.SecretKey) {
+		return errors.New("the secret key is missing or has spaces or control characters")
+	}
+	if d.CAPEM != "" {
+		if len(d.CAPEM) > 64<<10 || !strings.HasPrefix(strings.TrimSpace(d.CAPEM), "-----BEGIN CERTIFICATE-----") {
+			return errors.New("the CA must be a PEM certificate")
+		}
+		if strings.HasPrefix(d.Endpoint, "http://") {
+			return errors.New("a CA only matters for an https endpoint")
+		}
+	}
+	return nil
+}
+
 func validateDestination(d backupDestination) error {
+	switch d.Kind {
+	case "", kindSMB:
+	case kindS3:
+		if err := validateS3(d); err != nil {
+			return err
+		}
+		if !safeNameRe.MatchString(d.RepoDir) {
+			return errors.New("invalid repository folder")
+		}
+		if d.RepoPassword == "" {
+			return errors.New("the repository password is missing")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown destination type %q", d.Kind)
+	}
 	if !smbServerRe.MatchString(d.Server) {
 		return errors.New("the server must be a host name or an IP address")
 	}
@@ -161,8 +244,16 @@ func validateRequest(req backupRequest, needVolumes bool) error {
 	return nil
 }
 
-// repoPath is where the restic repository lives inside the helper.
+// repoPath is the restic repository: a folder under /repo inside the helper for a
+// share, an s3: URL for a bucket.
 func repoPath(d backupDestination) string {
+	if d.isS3() {
+		p := "s3:" + d.Endpoint + "/" + d.Bucket + "/"
+		if d.Subdir != "" {
+			p += d.Subdir + "/"
+		}
+		return p + d.RepoDir
+	}
 	if d.Subdir != "" {
 		return "/repo/" + d.Subdir + "/" + d.RepoDir
 	}
@@ -305,7 +396,11 @@ func newBackupSession(ctx context.Context, req backupRequest, id string) (*backu
 	if err := ensureResticImage(ctx); err != nil {
 		return nil, err
 	}
-	s := &backupSession{req: req, volume: "wharf-bk-" + id, prefix: "wharf-bk-" + id}
+	s := &backupSession{req: req, prefix: "wharf-bk-" + id}
+	if req.Dest.isS3() {
+		return s, nil // restic talks to the bucket itself: nothing to mount
+	}
+	s.volume = "wharf-bk-" + id
 	if err := createCIFSVolume(ctx, s.volume, req.Dest); err != nil {
 		return nil, err
 	}
@@ -314,6 +409,9 @@ func newBackupSession(ctx context.Context, req backupRequest, id string) (*backu
 
 // Close removes the share volume: it holds the password in its options.
 func (s *backupSession) Close() {
+	if s.volume == "" {
+		return
+	}
 	out, err := exec.Command("docker", "volume", "rm", "-f", s.volume).CombinedOutput()
 	if err != nil {
 		log.Printf("backup: remove volume %s: %v: %s", s.volume, err, strings.TrimSpace(string(out)))
@@ -335,17 +433,52 @@ func ensureResticImage(ctx context.Context) error {
 // secrets never appear in it: they are passed by name (-e NAME) and live in the
 // docker CLI's environment.
 func (s *backupSession) dockerRunArgs(name string, mounts []string, resticArgs []string) []string {
+	d := s.req.Dest
 	args := []string{
 		"run", "--rm", "--name", name, "--label", backupLabel,
 		"--security-opt", "no-new-privileges",
 		"-e", "RESTIC_PASSWORD", "-e", "RESTIC_REPOSITORY",
-		"-v", s.volume + ":/repo",
+	}
+	if d.isS3() {
+		args = append(args, "-e", "AWS_ACCESS_KEY_ID", "-e", "AWS_SECRET_ACCESS_KEY")
+		if d.Region != "" {
+			args = append(args, "-e", "AWS_DEFAULT_REGION")
+		}
+	} else {
+		args = append(args, "-v", s.volume+":/repo")
 	}
 	for _, m := range mounts {
 		args = append(args, "-v", m)
 	}
+	if d.isS3() && d.CAPEM != "" {
+		// restic reads a CA from a file: write it in the helper, then become restic
+		args = append(args, "-e", "WHARF_CA_PEM", "--entrypoint", "sh", resticImage, "-c", caWrapper, "restic")
+		return append(args, resticArgs...)
+	}
 	args = append(args, resticImage)
 	return append(args, resticArgs...)
+}
+
+// caWrapper runs restic with the private CA the destination names ($0 is "restic").
+const caWrapper = `printf '%s\n' "$WHARF_CA_PEM" > /tmp/wharf-ca.pem && exec restic --cacert /tmp/wharf-ca.pem "$@"`
+
+// resticEnv is the environment of the docker CLI that starts a helper; the
+// helper receives the same names through -e, so no value is on a command line.
+func resticEnv(d backupDestination) []string {
+	env := append(os.Environ(),
+		"RESTIC_PASSWORD="+d.RepoPassword,
+		"RESTIC_REPOSITORY="+repoPath(d),
+	)
+	if d.isS3() {
+		env = append(env, "AWS_ACCESS_KEY_ID="+d.AccessKey, "AWS_SECRET_ACCESS_KEY="+d.SecretKey)
+		if d.Region != "" {
+			env = append(env, "AWS_DEFAULT_REGION="+d.Region)
+		}
+		if d.CAPEM != "" {
+			env = append(env, "WHARF_CA_PEM="+d.CAPEM)
+		}
+	}
+	return env
 }
 
 // restic runs one restic command in a helper and waits for it. On cancellation
@@ -357,11 +490,21 @@ func (s *backupSession) restic(ctx context.Context, mounts []string, quiet bool,
 	name := fmt.Sprintf("%s-%d", s.prefix, s.seq)
 	s.mu.Unlock()
 
-	cmd := exec.CommandContext(ctx, "docker", s.dockerRunArgs(name, mounts, resticArgs)...)
-	cmd.Env = append(os.Environ(),
-		"RESTIC_PASSWORD="+s.req.Dest.RepoPassword,
-		"RESTIC_REPOSITORY="+repoPath(s.req.Dest),
-	)
+	// restic retries a failing S3 request for up to 15 minutes. A wrong key, a
+	// missing bucket or an unreachable endpoint must be told in seconds, so the
+	// commands that open or create the repository give up after a few retries.
+	runCtx := ctx
+	failFast := s.req.Dest.isS3() && opensRepository(resticArgs)
+	var watch *retryWatcher
+	if failFast {
+		var stop context.CancelFunc
+		runCtx, stop = context.WithCancel(ctx)
+		defer stop()
+		watch = &retryWatcher{limit: s3GiveUpAfter, cancel: stop}
+	}
+
+	cmd := exec.CommandContext(runCtx, "docker", s.dockerRunArgs(name, mounts, resticArgs)...)
+	cmd.Env = resticEnv(s.req.Dest)
 	stdout, stderr := &capBuffer{max: 1 << 20}, &capBuffer{max: 256 << 10}
 	if quiet {
 		cmd.Stdout = &statusFilter{dst: stdout}
@@ -369,6 +512,10 @@ func (s *backupSession) restic(ctx context.Context, mounts []string, quiet bool,
 		cmd.Stdout = stdout
 	}
 	cmd.Stderr = stderr
+	if watch != nil {
+		watch.dst = stderr
+		cmd.Stderr = watch
+	}
 	cmd.Cancel = func() error {
 		_ = exec.Command("docker", "stop", "-t", "20", name).Run()
 		return cmd.Process.Kill()
@@ -386,8 +533,86 @@ func (s *backupSession) restic(ctx context.Context, mounts []string, quiet bool,
 			stderr.Write([]byte(err.Error()))
 		}
 	}
-	secrets := []string{s.req.Dest.Password, s.req.Dest.RepoPassword}
+	if watch != nil && watch.tripped() {
+		exit = 1 // not "interrupted": restic was failing, and its last lines say why
+	}
+	secrets := s.req.Dest.secrets()
 	return resticOut{Exit: exit, Stdout: scrub(stdout.String(), secrets...), Stderr: scrub(stderr.String(), secrets...)}
+}
+
+// s3GiveUpAfter is how many "retrying after" lines a repository-opening command
+// may print before it is stopped: about ten seconds with restic's back-off.
+const s3GiveUpAfter = 3
+
+// opensRepository: the commands that fail fast on S3, because nothing has been
+// written yet and the user is waiting for an answer.
+func opensRepository(args []string) bool {
+	switch {
+	case len(args) >= 2 && args[0] == "cat" && args[1] == "config":
+		return true
+	case len(args) >= 1 && args[0] == "init":
+		return true
+	}
+	return false
+}
+
+// retryWatcher passes restic's stderr through and cancels the helper once it
+// has announced `limit` retries.
+type retryWatcher struct {
+	dst    io.Writer
+	limit  int
+	cancel context.CancelFunc
+
+	mu    sync.Mutex
+	seen  int
+	trips bool
+}
+
+func (w *retryWatcher) Write(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	w.mu.Lock()
+	w.seen += bytes.Count(p, []byte("retrying after"))
+	if w.seen >= w.limit && !w.trips {
+		w.trips = true
+		w.cancel()
+	}
+	w.mu.Unlock()
+	return n, err
+}
+
+func (w *retryWatcher) tripped() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.trips
+}
+
+// s3Reason turns the cause restic last reported for a failing S3 request into a
+// sentence a person can act on; "" when stderr holds no such line.
+func s3Reason(stderr string) string {
+	idx := strings.LastIndex(stderr, "retrying after ")
+	if idx < 0 {
+		return ""
+	}
+	line := stderr[idx:]
+	if nl := strings.IndexByte(line, '\n'); nl >= 0 {
+		line = line[:nl]
+	}
+	reason := line
+	if i := strings.Index(line, "s: "); i >= 0 { // "retrying after 1.2s: Stat: <reason>"
+		reason = strings.TrimSpace(line[i+3:])
+	}
+	reason = strings.TrimPrefix(reason, "Stat: ")
+	switch {
+	case strings.Contains(reason, "signature we calculated does not match"):
+		return "the endpoint refused the secret key (or the region is wrong)"
+	case strings.Contains(reason, "Access Key Id you provided does not exist"):
+		return "the endpoint does not know this access key"
+	case strings.Contains(reason, "specified bucket does not exist"):
+		return "the bucket does not exist (initializing the repository creates it)"
+	case strings.Contains(reason, "Access Denied"), strings.Contains(reason, "AccessDenied"):
+		return "the keys are valid but not allowed to use this bucket"
+	}
+	return "the endpoint cannot be used: " + reason
 }
 
 // ---- reading restic
@@ -419,6 +644,9 @@ func classify(o resticOut) (code, msg string) {
 		return codeDocker, "docker could not run the helper: " + firstLines(text, 3)
 	case 130, 137, 143:
 		return codeCancelled, "the operation was interrupted"
+	}
+	if reason := s3Reason(text); reason != "" {
+		return codeRestic, reason
 	}
 	return codeRestic, "restic failed (exit " + fmt.Sprint(o.Exit) + "): " + firstLines(text, 4)
 }
@@ -560,6 +788,9 @@ func backupTest(ctx context.Context, req backupRequest, id string) ([]byte, erro
 			res.Initialized = true
 		case 10:
 			res.Message = "the share is writable; the repository is not initialized yet"
+			if req.Dest.isS3() {
+				res.Message = "the bucket is reachable and the keys are accepted; the repository is not initialized yet"
+			}
 		default:
 			_, res.Message = classify(cat)
 		}
@@ -569,6 +800,12 @@ func backupTest(ctx context.Context, req backupRequest, id string) ([]byte, erro
 
 // probe runs the writability check through the restic image's own sh.
 func (s *backupSession) probe(ctx context.Context) resticOut {
+	if s.req.Dest.isS3() {
+		// nothing to mount, and no way to write a scratch object without a client of
+		// our own: reachability and the keys are proven by reading the repository's
+		// config, and write access by the first init or backup
+		return resticOut{}
+	}
 	s.mu.Lock()
 	s.seq++
 	name := fmt.Sprintf("%s-%d", s.prefix, s.seq)
@@ -589,7 +826,7 @@ func (s *backupSession) probe(ctx context.Context) resticOut {
 			stderr.Write([]byte(err.Error()))
 		}
 	}
-	return resticOut{Exit: exit, Stderr: scrub(stderr.String(), s.req.Dest.Password, s.req.Dest.RepoPassword)}
+	return resticOut{Exit: exit, Stderr: scrub(stderr.String(), s.req.Dest.secrets()...)}
 }
 
 func backupInit(ctx context.Context, req backupRequest, id string) ([]byte, error) {

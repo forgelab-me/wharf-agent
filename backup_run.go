@@ -422,7 +422,7 @@ func executeRun(ctx context.Context, req backupRequest, restore bool) runReport 
 	}
 	s, err := newBackupSession(ctx, req, req.RunID)
 	if err != nil {
-		return runReport{Kind: kind, Status: "error", Code: codeDocker, Message: scrub(err.Error(), req.Dest.Password, req.Dest.RepoPassword)}
+		return runReport{Kind: kind, Status: "error", Code: codeDocker, Message: scrub(err.Error(), req.Dest.secrets()...)}
 	}
 	defer s.Close()
 	e := &backupExecutor{r: s, d: newCLIDocker()}
