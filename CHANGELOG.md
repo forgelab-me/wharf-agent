@@ -2,6 +2,15 @@
 
 All notable changes to `wharf-agent` are documented here. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match the `vX.Y.Z` git tags that trigger a release build.
 
+## [0.16.0] - 2026-12-07
+
+### Added
+- **Listing and streaming the content of a snapshot.** Two new actions, `backup_ls` and `backup_dump`, read a restic repository without writing to it. `backup_ls` answers in the reply with one folder of one volume (restic's `ls --json --long`, only the direct children, the first 2000 and a note when there are more). `backup_dump` accepts at once and then runs `restic dump` (a file as it is, a folder as `tar` or `zip`), piping its output into a request to the controller's `/agent/backup-downloads/{id}` as it is produced, so a file of any size passes through with no copy on the host. The snapshot is opened as `<id>:/volumes/<volume>`, which confines every path to that volume, and a path with `..`, a control character or no leading `/` is refused before restic is called. Nothing is on a command line that was not before. A restic that fails before its first byte is reported as a message (*that file or folder is not in this snapshot*, a wrong repository password, a certificate…); one that fails later breaks the request, so the controller cuts the download. A controller that stops reading stops restic and removes its container, instead of leaving it blocked on a full pipe. Two downloads at most at once. Needs controller 0.33.0 to be used.
+- **A path that is not in a snapshot is said so** (*that file or folder is not in this snapshot*) instead of restic's own message.
+
+### Fixed
+- **A certificate restic cannot verify is explained.** restic reports a TLS failure either as retry lines or, for the bucket check of `init`, as a single fatal error with no retry line, which the retry-line translation of 0.15.0 never saw: the page showed `restic failed (exit 1): Fatal: … x509: certificate signed by unknown authority`. It now says *the endpoint's certificate is not trusted: paste the CA that signed it…* (and, when the CA is already there, that the host may be reaching another server than the one meant, such as a name with a public and a private address), or that the certificate does not cover the address, or that it is expired or not valid yet.
+
 ## [0.15.0] - 2026-12-06
 
 ### Added

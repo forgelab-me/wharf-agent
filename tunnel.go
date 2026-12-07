@@ -337,8 +337,10 @@ func handleCommand(ctx context.Context, conn *websocket.Conn, writeMu *sync.Mute
 		out, err = exec.Command("docker", "network", "rm", msg.ContainerID).CombinedOutput()
 	case "volume_list", "volume_read", "volume_write", "volume_rename", "volume_delete":
 		out, err = handleVolumeCommand(msg)
-	case "backup_test", "backup_init", "backup_snapshots":
+	case "backup_test", "backup_init", "backup_snapshots", "backup_ls":
 		out, err = handleBackupCommand(ctx, msg)
+	case "backup_dump":
+		out, err = startBackupDownload(msg)
 	case "backup_run", "backup_restore":
 		out, err = startBackupRun(msg)
 	default:

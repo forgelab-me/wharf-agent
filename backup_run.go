@@ -507,6 +507,8 @@ func handleBackupCommand(ctx context.Context, msg tunnelMessage) ([]byte, error)
 		return backupInit(ctx, *req, id)
 	case "backup_snapshots":
 		return backupSnapshots(ctx, *req, id)
+	case "backup_ls":
+		return backupList(ctx, *req, id)
 	}
 	return nil, fmt.Errorf("unknown backup action %q", msg.Action)
 }

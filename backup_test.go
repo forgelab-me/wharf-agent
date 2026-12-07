@@ -255,6 +255,26 @@ func TestS3FailuresAreTranslatedFromWhatResticReports(t *testing.T) {
 	}
 }
 
+func TestCertificateFailuresAreExplainedWithoutRetryLines(t *testing.T) {
+	prefix := `Fatal: create repository at s3:https://s3.example.lan/wharf-backups/abc failed: Fatal: unable to open repository at s3:https://s3.example.lan/wharf-backups/abc: client.BucketExists: Get "https://s3.example.lan/wharf-backups/?location=": `
+	cases := map[string]string{
+		"tls: failed to verify certificate: x509: certificate signed by unknown authority":                                         "paste the CA",
+		"tls: failed to verify certificate: x509: certificate is valid for a.lan, not s3.example.lan":                              "does not cover",
+		"tls: failed to verify certificate: x509: cannot validate certificate for 10.0.0.9 because it doesn't contain any IP SANs": "does not cover",
+		"tls: failed to verify certificate: x509: certificate has expired or is not yet valid: current time 2030 is after":         "expired",
+		"tls: failed to verify certificate: x509: something unforeseen":                                                            "cannot be verified",
+	}
+	for tail, want := range cases {
+		code, msg := classify(resticOut{Exit: 1, Stderr: prefix + tail + "\n"})
+		if code != codeRestic || !strings.Contains(msg, want) {
+			t.Errorf("%q → %s %q, want it to contain %q", tail, code, msg, want)
+		}
+	}
+	if tlsReason("Fatal: something else") != "" {
+		t.Error("only certificate failures are explained")
+	}
+}
+
 func TestRetryWatcherCancelsAfterTheLimitAndPassesOutputThrough(t *testing.T) {
 	var sink bytes.Buffer
 	cancelled := 0

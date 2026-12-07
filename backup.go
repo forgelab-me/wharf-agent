@@ -93,6 +93,11 @@ type backupRequest struct {
 	Snapshot  string `json:"snapshot,omitempty"`
 	Volume    string `json:"volume,omitempty"`
 	NewVolume string `json:"new_volume,omitempty"`
+
+	// browsing a snapshot: a folder to list, or a file or folder to send
+	Path       string `json:"path,omitempty"`        // inside the volume, "/" or "" for its root
+	Archive    string `json:"archive,omitempty"`     // "tar" or "zip", for a folder
+	DownloadID string `json:"download_id,omitempty"` // the controller's rendezvous for the stream
 }
 
 // ---- validation: everything below ends up in a docker option string or a path
@@ -615,6 +620,24 @@ func s3Reason(stderr string) string {
 	return "the endpoint cannot be used: " + reason
 }
 
+// tlsReason explains a certificate failure. restic reports it in two shapes:
+// as retry lines (a Stat) that s3Reason would only repeat, and as a single fatal
+// error (the bucket check of init), with no retry line at all.
+func tlsReason(stderr string) string {
+	if !strings.Contains(stderr, "x509:") && !strings.Contains(stderr, "tls: failed to verify certificate") {
+		return ""
+	}
+	switch {
+	case strings.Contains(stderr, "unknown authority"):
+		return "the endpoint's certificate is not trusted: paste the CA that signed it in the destination's CA certificate field. If it is already there, this host may be reaching another server than the one you mean (a name with several addresses, or a public one): check what the name resolves to from the host, and from a container on it"
+	case strings.Contains(stderr, "certificate is valid for"), strings.Contains(stderr, "doesn't contain any IP SANs"):
+		return "the endpoint's certificate does not cover the address given as endpoint: use a name or an address the certificate lists"
+	case strings.Contains(stderr, "expired"), strings.Contains(stderr, "not yet valid"):
+		return "the endpoint's certificate is expired or not valid yet (check its dates, and the clock of this host)"
+	}
+	return "the endpoint's certificate cannot be verified: " + firstLines(stderr, 2)
+}
+
 // ---- reading restic
 
 // backup error codes: a closed list, so the page can say what kind of failure it is.
@@ -644,6 +667,12 @@ func classify(o resticOut) (code, msg string) {
 		return codeDocker, "docker could not run the helper: " + firstLines(text, 3)
 	case 130, 137, 143:
 		return codeCancelled, "the operation was interrupted"
+	}
+	if reason := tlsReason(text); reason != "" {
+		return codeRestic, reason
+	}
+	if strings.Contains(text, "not found in snapshot") {
+		return codeRestic, "that file or folder is not in this snapshot"
 	}
 	if reason := s3Reason(text); reason != "" {
 		return codeRestic, reason
