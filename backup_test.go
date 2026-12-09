@@ -255,6 +255,13 @@ func TestS3FailuresAreTranslatedFromWhatResticReports(t *testing.T) {
 	}
 }
 
+func TestALockedRepositoryPointsToTheUnlockAction(t *testing.T) {
+	code, msg := classify(resticOut{Exit: 11, Stderr: "unable to create lock in backend"})
+	if code != codeLocked || !strings.Contains(msg, "locked by another operation") || !strings.Contains(msg, "Remove stale locks") {
+		t.Errorf("got %s %q", code, msg)
+	}
+}
+
 func TestCertificateFailuresAreExplainedWithoutRetryLines(t *testing.T) {
 	prefix := `Fatal: create repository at s3:https://s3.example.lan/wharf-backups/abc failed: Fatal: unable to open repository at s3:https://s3.example.lan/wharf-backups/abc: client.BucketExists: Get "https://s3.example.lan/wharf-backups/?location=": `
 	cases := map[string]string{

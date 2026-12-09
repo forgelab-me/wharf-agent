@@ -2,6 +2,14 @@
 
 All notable changes to `wharf-agent` are documented here. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match the `vX.Y.Z` git tags that trigger a release build.
 
+## [0.17.0] - 2026-12-08
+
+### Added
+- **Removing the locks of a repository.** A new quick action, `backup_unlock`, runs `restic unlock` in a helper: it removes the locks restic considers stale (no refresh for 30 minutes). With `unlock_all` it runs `restic unlock --remove-all`, which also removes the live ones. An interrupted `forget --prune` (an agent restart, a helper stopped after its grace period) left an exclusive lock that nothing removed, and every later test, backup or restore failed with *the repository is locked by another operation*: a helper container has a new host name each time, so restic never recognizes its own dead locks.
+
+### Changed
+- The *locked by another operation* message now says what to do when no run is in progress.
+
 ## [0.16.0] - 2026-12-07
 
 ### Added

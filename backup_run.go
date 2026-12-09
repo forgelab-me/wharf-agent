@@ -505,6 +505,8 @@ func handleBackupCommand(ctx context.Context, msg tunnelMessage) ([]byte, error)
 		return backupTest(ctx, *req, id)
 	case "backup_init":
 		return backupInit(ctx, *req, id)
+	case "backup_unlock":
+		return backupUnlock(ctx, *req, id)
 	case "backup_snapshots":
 		return backupSnapshots(ctx, *req, id)
 	case "backup_ls":

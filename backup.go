@@ -98,6 +98,9 @@ type backupRequest struct {
 	Path       string `json:"path,omitempty"`        // inside the volume, "/" or "" for its root
 	Archive    string `json:"archive,omitempty"`     // "tar" or "zip", for a folder
 	DownloadID string `json:"download_id,omitempty"` // the controller's rendezvous for the stream
+
+	// unlock: also remove the locks restic still considers live (--remove-all)
+	UnlockAll bool `json:"unlock_all,omitempty"`
 }
 
 // ---- validation: everything below ends up in a docker option string or a path
@@ -660,7 +663,7 @@ func classify(o resticOut) (code, msg string) {
 	case 10:
 		return codeNotInitialized, "the repository is not initialized for this host: use Initialize the repository on the job's page (once per host)"
 	case 11:
-		return codeLocked, "the repository is locked by another operation"
+		return codeLocked, "the repository is locked by another operation (if no backup is running, an earlier run left a lock behind: use Remove stale locks on the job's page)"
 	case 12:
 		return codeWrongPassword, "the repository password is wrong"
 	case 125:
@@ -873,6 +876,29 @@ func backupInit(ctx context.Context, req backupRequest, id string) ([]byte, erro
 			return nil, errors.New(msg)
 		}
 		return map[string]bool{"initialized": true}, nil
+	})
+}
+
+// backupUnlock removes the locks an interrupted run left in the repository.
+// By default only the stale ones go (restic's own rule: no refresh for 30
+// minutes, or the owning process is gone); UnlockAll also removes the live
+// ones, which is only safe when nothing else is using the repository.
+func backupUnlock(ctx context.Context, req backupRequest, id string) ([]byte, error) {
+	return runQuick(ctx, req, id, func(s *backupSession) (any, error) {
+		if o := s.probe(ctx); o.Exit != 0 {
+			_, msg := classify(o)
+			return nil, errors.New(msg)
+		}
+		args := []string{"unlock"}
+		if req.UnlockAll {
+			args = append(args, "--remove-all")
+		}
+		o := s.restic(ctx, nil, false, args...)
+		if o.Exit != 0 {
+			_, msg := classify(o)
+			return nil, errors.New(msg)
+		}
+		return map[string]any{"unlocked": true, "output": firstLines(o.Stdout, 3)}, nil
 	})
 }
 
