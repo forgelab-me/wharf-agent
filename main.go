@@ -28,7 +28,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const stacksDir = "/opt/wharf-agent/stacks"
+var stacksDir = "/opt/wharf-agent/stacks"
 
 // version is overridden at build time via
 // -ldflags "-X main.version=$VERSION" (cf. Dockerfile) -- CI sets it from
@@ -463,10 +463,10 @@ func runGitDeploy(client *http.Client, controllerURL string, cmd commandResponse
 	}
 
 	if haveSecrets {
-		if err := writeEnvFile(dir, env); err != nil {
+		if err := writeEnvFile(composeDir, env); err != nil {
 			return "failed", err.Error(), composeContent
 		}
-		if err := writeSecretFiles(dir, env, binary, composeContent); err != nil {
+		if err := writeSecretFiles(composeDir, env, binary, composeContent); err != nil {
 			return "failed", err.Error(), composeContent
 		}
 	}
@@ -478,7 +478,7 @@ func runGitDeploy(client *http.Client, controllerURL string, cmd commandResponse
 	}
 
 	status, output = runComposeUp(dir, files, cmd.StackID, cmd.RegistryAuths)
-	output = notes + output + removeEnvFile(dir)
+	output = notes + output + removeEnvFile(composeDir)
 	return status, output, composeContent
 }
 

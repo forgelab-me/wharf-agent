@@ -2,6 +2,11 @@
 
 All notable changes to `wharf-agent` are documented here. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match the `vX.Y.Z` git tags that trigger a release build.
 
+## [0.17.1] - 2026-12-14
+
+### Fixed
+- **A stack whose first compose file is in a sub-folder got none of its secrets.** The agent wrote the `.env` and the `secrets/` folder at the root of the clone, but Docker Compose takes the folder of the first `-f` file as the project folder, and reads `.env` and resolves `./secrets/KEY` from there. With a compose path such as `node1/node.yaml,compose.yaml` (or a single `deploy/compose.yaml`), an `environment:`-sourced secret was *not set* when the container started (`environment variable "X" required by secret "…" is not set`), a `${KEY}` came out empty and a `file:` secret had no file to mount. Both are now written, and the `.env` removed after `up`, next to the first compose file, as the documentation says. A repository whose compose file is at its root is unchanged.
+
 ## [0.17.0] - 2026-12-08
 
 ### Added
