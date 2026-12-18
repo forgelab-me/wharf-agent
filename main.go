@@ -322,7 +322,7 @@ func runLocalDeploy(cmd commandResponse) (status, output, composeContent string)
 		notes = missingSecretsNote(missing, cmd.Env)
 	}
 
-	status, output = runComposeUp(dir, []string{"compose.yaml"}, cmd.StackID, cmd.RegistryAuths)
+	status, output = runComposeUp(dir, []string{"compose.yaml"}, cmd.StackID, cmd.RegistryAuths, cmd.ComposeContent)
 	output = notes + output + removeEnvFile(dir)
 	return status, output, cmd.ComposeContent
 }
@@ -477,7 +477,7 @@ func runGitDeploy(client *http.Client, controllerURL string, cmd commandResponse
 		notes += missingSecretsNote(missing, env)
 	}
 
-	status, output = runComposeUp(dir, files, cmd.StackID, cmd.RegistryAuths)
+	status, output = runComposeUp(dir, files, cmd.StackID, cmd.RegistryAuths, composeContent)
 	output = notes + output + removeEnvFile(composeDir)
 	return status, output, composeContent
 }
@@ -790,16 +790,40 @@ func writeSecretFiles(dir string, env map[string]string, binary map[string]bool,
 // stack restarting on every deploy rather than only the ones that
 // changed -- acceptable for the small, self-hosted stacks Wharf targets,
 // and a predictable rule beats a clever one that occasionally lies.
-func runComposeUp(dir string, composeFiles []string, stackID string, registryAuths map[string]registryAuth) (status, output string) {
+//
+// Services with a `build:` section are built here, before anything is
+// recreated (cf. composebuild.go): `up` alone would keep an image built by an
+// earlier deploy whatever changed in the Dockerfile or its context. Only the
+// services without `build:` are pulled then. A failed build stops the deploy
+// before the running containers are touched. composeContent is the
+// uninterpolated compose document; "" means no build step.
+func runComposeUp(dir string, composeFiles []string, stackID string, registryAuths map[string]registryAuth, composeContent string) (status, output string) {
 	loginOut := dockerLogin(registryAuths)
 
-	pullArgs := append(append([]string{"compose"}, composeFileArgs(composeFiles)...), "-p", stackID, "pull", "--ignore-pull-failures")
-	pullCmd := exec.Command("docker", pullArgs...)
-	pullCmd.Dir = dir
-	pullOut, _ := pullCmd.CombinedOutput()
+	hasBuild, pullable := composeBuildPlan(composeContent)
+
+	pullOut := []byte(nil)
+	if !hasBuild || len(pullable) > 0 {
+		pullArgs := append(append([]string{"compose"}, composeFileArgs(composeFiles)...), "-p", stackID, "pull", "--ignore-pull-failures")
+		if hasBuild {
+			pullArgs = append(pullArgs, pullable...)
+		}
+		pullCmd := exec.Command("docker", pullArgs...)
+		pullCmd.Dir = dir
+		pullOut, _ = pullCmd.CombinedOutput()
+	}
+
+	buildOut := ""
+	if hasBuild {
+		var buildStatus string
+		buildStatus, buildOut = runCompose(dir, composeFiles, stackID, "build", "--pull")
+		if buildStatus != "succeeded" {
+			return "failed", loginOut + string(pullOut) + "build failed, nothing was recreated:\n" + buildOut
+		}
+	}
 
 	status, output = runCompose(dir, composeFiles, stackID, "up", "-d", "--remove-orphans", "--force-recreate")
-	return status, loginOut + string(pullOut) + output
+	return status, loginOut + string(pullOut) + buildOut + output
 }
 
 // dockerLogin authenticates to every registry credential the controller

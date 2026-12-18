@@ -2,6 +2,19 @@
 
 All notable changes to `wharf-agent` are documented here. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match the `vX.Y.Z` git tags that trigger a release build.
 
+## [0.18.0] - 2026-12-18
+
+### Added
+- **A service with `build:` is built at each deploy.** `docker compose up` only builds an image that does not exist yet, so a changed Dockerfile or source file was never picked up: the container was recreated from the image of an earlier deploy. When the compose file has at least one service with a `build:` section, the agent now runs `docker compose build --pull` before `up`, and puts its output in the deployment log. A failed build fails the deploy **before** any container is recreated, so what is running stays as it is. The image is built on the host that deploys and stays there (no registry push, no separate build object: the compose file in the repository says what to build). The `.env` is still present during the build, so a `${VAR}` in `build.args` is resolved. Applies to Git stacks (the Dockerfile and its context are in the clone); on a local stack only a remote build context (a Git URL) can work. Checked against a real Docker Engine: a file changed between two deploys is picked up with the build step, and is not without it; and `docker compose build --pull` runs from the agent's own image (classic builder, see below).
+
+### Changed
+- For a stack with `build:`, the pre-`up` pull only names the services without `build:`, and is skipped when there is none, instead of trying the registry for an image that only exists here. A stack without any `build:` runs exactly the same commands as before.
+
+### Known limits
+- **The classic builder.** The agent image has Docker Compose but not the `buildx` plugin, so Compose builds with the classic builder and says so in the deployment log (*buildx Docker CLI plugin not found: falling back to the classic builder*). The build works, but the BuildKit-only features do not: `build.secrets`, `RUN --mount=...`, `ssh`, additional contexts, multi-platform. A Dockerfile that uses one fails with *the classic builder doesn't support secrets*. Adding `docker-cli-buildx` to the image enables them (tried: a build with `build.secrets` and `RUN --mount=type=secret` then succeeds); it is not done in this version.
+- A build argument ends up in the history of the image, so a real secret should not be passed as `build.args`. Until the image has buildx there is no way to pass a build secret.
+- A service that gets its `build:` from `extends` is not seen and keeps Compose's own build-if-missing behaviour.
+
 ## [0.17.1] - 2026-12-14
 
 ### Fixed
