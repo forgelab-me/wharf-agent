@@ -16,7 +16,10 @@ FROM alpine:3.25.0
 # up` directly (Option C, no ephemeral container - cf. ARCHITECTURE.md,
 # Flow de déploiement). Talks to the host's daemon over the mounted socket,
 # doesn't need or run its own.
-RUN apk add --no-cache ca-certificates docker-cli docker-cli-compose git openssh-client-default
+# docker-cli-buildx: without it Compose builds a `build:` service with the
+# classic builder, which has no build.secrets, RUN --mount, ssh or additional
+# contexts. With it the build goes through the host daemon's own BuildKit.
+RUN apk add --no-cache ca-certificates docker-cli docker-cli-buildx docker-cli-compose git openssh-client-default
 COPY --from=build /out/wharf-agent /usr/local/bin/wharf-agent
 # Static baseline for a plain local `docker build` -- CI's own --label
 # flags (docker/metadata-action, cf. .github/workflows/agent.yml) take

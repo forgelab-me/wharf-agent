@@ -2,6 +2,12 @@
 
 All notable changes to `wharf-agent` are documented here. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match the `vX.Y.Z` git tags that trigger a release build.
 
+## [0.18.1] - 2026-12-18
+
+### Changed
+- **`build:` services are now built by BuildKit.** The image includes the `buildx` plugin (`docker-cli-buildx`), so Compose no longer falls back to the classic builder (*buildx Docker CLI plugin not found*) and the BuildKit-only features of a Dockerfile work: `build.secrets` (the way to pass a real secret to a build, without it staying in the image history), `RUN --mount=type=secret|cache|bind`, `ssh`, additional contexts, multi-platform. Tried from the new image against a real Docker Engine: a build with `build.secrets` and `RUN --mount=type=secret`, then the pull, build and `up` sequence of a deploy, then a changed file picked up at the next one. The build still runs in the host daemon's own BuildKit; nothing is installed on the host.
+- **What to expect.** The image is larger: 107 MB before, 182 MB now (the plugin alone is 75 MB). The deployment log shows BuildKit's step-by-step output instead of the classic builder's, and the first deploy of a `build:` service after the upgrade rebuilds it from scratch, the two builders not sharing a cache. A stack without `build:` is not affected.
+
 ## [0.18.0] - 2026-12-18
 
 ### Added
