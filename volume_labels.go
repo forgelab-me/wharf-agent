@@ -18,6 +18,7 @@ const (
 	maxVolumeLabels     = 64
 	maxVolumeLabelKey   = 128
 	maxVolumeLabelValue = 256
+	maxVolumeFSType     = 32
 )
 
 // dockerVolumesSnapshot lists the volumes, with their labels. The engine API
@@ -53,6 +54,8 @@ func engineVolumes(ctx context.Context, client *http.Client, base string) ([]vol
 			Name   string            `json:"Name"`
 			Driver string            `json:"Driver"`
 			Labels map[string]string `json:"Labels"`
+			// only the filesystem type is kept: cf. volumeFSType
+			Options map[string]string `json:"Options"`
 		} `json:"Volumes"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
@@ -60,9 +63,28 @@ func engineVolumes(ctx context.Context, client *http.Client, base string) ([]vol
 	}
 	reports := make([]volumeReport, 0, len(body.Volumes))
 	for _, v := range body.Volumes {
-		reports = append(reports, volumeReport{Name: v.Name, Driver: v.Driver, Labels: capLabels(v.Labels)})
+		reports = append(reports, volumeReport{Name: v.Name, Driver: v.Driver, FSType: volumeFSType(v.Options), Labels: capLabels(v.Labels)})
 	}
 	return reports, nil
+}
+
+// volumeFSType is what a "local" volume is really made of, from the options it
+// was created with: cifs, nfs, tmpfs, or "bind" for a bind of a host folder
+// (type none, o=bind). Only this word leaves the host: the other options
+// (o, device) carry user names, passwords and addresses.
+func volumeFSType(opts map[string]string) string {
+	t := strings.ToLower(strings.TrimSpace(opts["type"]))
+	if t == "none" {
+		for _, o := range strings.Split(opts["o"], ",") {
+			if k := strings.TrimSpace(o); k == "bind" || k == "rbind" {
+				return "bind"
+			}
+		}
+	}
+	if len(t) > maxVolumeFSType {
+		t = t[:maxVolumeFSType]
+	}
+	return t
 }
 
 func cliVolumes() ([]volumeReport, error) {

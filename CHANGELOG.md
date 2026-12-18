@@ -2,6 +2,11 @@
 
 All notable changes to `wharf-agent` are documented here. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match the `vX.Y.Z` git tags that trigger a release build.
 
+## [0.19.0] - 2026-12-18
+
+### Added
+- **A volume reports what it is made of.** A `local` volume created with `driver_opts` (`type: cifs`, `nfs`, `tmpfs`, or `none` with `o: bind`) now reports that word as `fs_type` in the volume snapshot, so the controller can show *local (cifs)*. Only the type leaves the host: `o` and `device` hold user names, passwords and addresses, and are not sent. Read from the engine API's volume list; the `docker volume ls` fallback has no options, so it reports none.
+
 ## [0.18.1] - 2026-12-18
 
 ### Changed

@@ -49,7 +49,8 @@ type imageReport struct {
 type volumeReport struct {
 	Name   string            `json:"name"`
 	Driver string            `json:"driver"`
-	Labels map[string]string `json:"labels,omitempty"` // cf. volume_labels.go: a backup job can choose volumes by them
+	FSType string            `json:"fs_type,omitempty"` // cf. volumeFSType: cifs, nfs, bind... of a "local" volume
+	Labels map[string]string `json:"labels,omitempty"`  // cf. volume_labels.go: a backup job can choose volumes by them
 }
 
 type networkReport struct {

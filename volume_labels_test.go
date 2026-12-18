@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -57,6 +58,48 @@ func TestEngineVolumesReadsTheLabelsAsADictionary(t *testing.T) {
 	defer failing.Close()
 	if _, err := engineVolumes(context.Background(), failing.Client(), failing.URL); err == nil {
 		t.Error("an engine error falls back to the CLI")
+	}
+}
+
+func TestEngineVolumesReportsTheFilesystemTypeAndNothingElseOfTheOptions(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"Volumes":[
+			{"Name":"versitygw_data","Driver":"local","Options":{"type":"cifs","device":"//192.168.1.231/s3","o":"addr=192.168.1.231,username=me,password=secret,vers=3.0"}},
+			{"Name":"bound","Driver":"local","Options":{"type":"none","device":"/srv/data","o":"bind"}},
+			{"Name":"plain","Driver":"local","Options":null}]}`))
+	}))
+	defer srv.Close()
+	vols, err := engineVolumes(context.Background(), srv.Client(), srv.URL)
+	if err != nil || len(vols) != 3 {
+		t.Fatalf("volumes = %+v %v", vols, err)
+	}
+	for i, want := range []string{"cifs", "bind", ""} {
+		if vols[i].FSType != want {
+			t.Errorf("%s: fs type %q, want %q", vols[i].Name, vols[i].FSType, want)
+		}
+	}
+	raw, _ := json.Marshal(vols)
+	if strings.Contains(string(raw), "secret") || strings.Contains(string(raw), "192.168") {
+		t.Errorf("the options must not leave the host: %s", raw)
+	}
+}
+
+func TestVolumeFSType(t *testing.T) {
+	cases := []struct {
+		opts map[string]string
+		want string
+	}{
+		{nil, ""},
+		{map[string]string{"type": "NFS", "o": "addr=10.0.0.1,rw"}, "nfs"},
+		{map[string]string{"type": "tmpfs", "device": "tmpfs"}, "tmpfs"},
+		{map[string]string{"type": "none", "o": "rbind"}, "bind"},
+		{map[string]string{"type": "none", "o": "ro"}, "none"},
+		{map[string]string{"type": strings.Repeat("x", 100)}, strings.Repeat("x", maxVolumeFSType)},
+	}
+	for _, c := range cases {
+		if got := volumeFSType(c.opts); got != c.want {
+			t.Errorf("%v → %q, want %q", c.opts, got, c.want)
+		}
 	}
 }
 
