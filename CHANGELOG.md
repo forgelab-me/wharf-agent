@@ -2,6 +2,8 @@
 
 All notable changes to `wharf-agent` are documented here. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match the `vX.Y.Z` git tags that trigger a release build.
 
+## [Unreleased]
+
 ## [0.19.0] - 2026-12-18
 
 ### Added
