@@ -42,17 +42,17 @@ jobs:
     steps:
       - name: Get a token that may push the release commit and the tag
         id: app
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_KEY }}
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           token: ${{ steps.app.outputs.token }}
 
-      - uses: forgelab-me/.github/actions/release@v1
+      - uses: forgelab-me/.github/actions/release@a46eaddbbbec792d9d90d9bd33409af3338183e8 # v1
         with:
           bump: ${{ inputs.bump }}
           version: ${{ inputs.version }}
